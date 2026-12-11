@@ -64,7 +64,9 @@ func TestManifestResumeLogic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := manifest.Append(manifestEntryFor(item, t.TempDir(), statusCompleted)); err != nil {
+	entry := manifestEntryFor(item, t.TempDir(), statusCompleted)
+	entry.Summary = &fixer.RunReportSummary{TotalMedia: 1, OutputMedia: 1}
+	if err := manifest.Append(entry); err != nil {
 		t.Fatal(err)
 	}
 	if err := manifest.Close(); err != nil {
@@ -83,7 +85,7 @@ func TestManifestResumeLogic(t *testing.T) {
 	}
 
 	reviewEntry := manifestEntryFor(item, t.TempDir(), statusCompletedReview)
-	reviewEntry.ZipFingerprint = item.Fingerprint
+	reviewEntry.Summary = entry.Summary
 	if err := reopened.Append(reviewEntry); err != nil {
 		t.Fatal(err)
 	}
@@ -323,13 +325,13 @@ func TestRunReportsStableCurrentZipIndexAfterFailures(t *testing.T) {
 			VerifyWrites:        false,
 			RestoreMOVExtension: false,
 		},
-		Process: func(_ context.Context, _ string, outputPath string, progressCh chan<- fixer.Progress, _ fixer.ProcessOptions) error {
+		Process: func(_ context.Context, sourcePath string, outputPath string, progressCh chan<- fixer.Progress, _ fixer.ProcessOptions) error {
 			defer close(progressCh)
 			called++
 			if called <= 2 {
 				return fmt.Errorf("forced fail %d", called)
 			}
-			writeCleanReport(t, outputPath)
+			writeCleanReport(t, sourcePath, outputPath)
 			return nil
 		},
 		Progress: func(progress BatchProgress) {
@@ -532,7 +534,7 @@ func TestRunNeverDeletesZipFile(t *testing.T) {
 			if filepath.Base(sourcePath) != "Google Photos" {
 				t.Fatalf("expected Google Photos input, got %s", sourcePath)
 			}
-			writeCleanReport(t, outputPath)
+			writeCleanReport(t, sourcePath, outputPath)
 			return nil
 		},
 	})
@@ -581,13 +583,13 @@ func TestRunFinishesPhaseOneBeforeMissingMotionToolError(t *testing.T) {
 			VerifyWrites:        false,
 			RestoreMOVExtension: false,
 		},
-		Process: func(_ context.Context, _ string, outputPath string, progressCh chan<- fixer.Progress, processOptions fixer.ProcessOptions) error {
+		Process: func(_ context.Context, sourcePath string, outputPath string, progressCh chan<- fixer.Progress, processOptions fixer.ProcessOptions) error {
 			defer close(progressCh)
 			called++
 			if processOptions.CreateMotionPhotos {
 				t.Fatal("phase 1 received motion merge option")
 			}
-			writeCleanReport(t, outputPath)
+			writeCleanReport(t, sourcePath, outputPath)
 			return nil
 		},
 	})
@@ -673,10 +675,10 @@ func TestRunCompletesWithReviewCleansTempAndSkipsRerun(t *testing.T) {
 			RestoreMOVExtension: false,
 			Deduplicate:         true,
 		},
-		Process: func(_ context.Context, _ string, outputPath string, progressCh chan<- fixer.Progress, _ fixer.ProcessOptions) error {
+		Process: func(_ context.Context, sourcePath string, outputPath string, progressCh chan<- fixer.Progress, _ fixer.ProcessOptions) error {
 			defer close(progressCh)
 			called++
-			writeReviewReport(t, outputPath)
+			writeReviewReport(t, sourcePath, outputPath)
 			return nil
 		},
 	}
@@ -741,7 +743,7 @@ func TestRunStagesCommitsCleansAndSkipsRerun(t *testing.T) {
 			VerifyWrites:        false,
 			RestoreMOVExtension: false,
 		},
-		Process: func(_ context.Context, _ string, stagingRoot string, progressCh chan<- fixer.Progress, processOptions fixer.ProcessOptions) error {
+		Process: func(_ context.Context, sourcePath string, stagingRoot string, progressCh chan<- fixer.Progress, processOptions fixer.ProcessOptions) error {
 			defer close(progressCh)
 			called++
 			stagedPath := filepath.Join(stagingRoot, "Photos from 2024", "IMG_0001.jpg")
@@ -752,7 +754,7 @@ func TestRunStagesCommitsCleansAndSkipsRerun(t *testing.T) {
 			if err := os.WriteFile(stagedPath, []byte("fixed"), 0o644); err != nil {
 				return err
 			}
-			writeStagingReport(t, processOptions.RuntimeRoot, fixer.ProcessRecord{
+			writeStagingReport(t, sourcePath, processOptions.RuntimeRoot, fixer.ProcessRecord{
 				SourceID:      processOptions.SourceID,
 				SourceRelPath: "Photos from 2024/IMG_0001.jpg",
 				OutputPath:    finalPath,
@@ -812,13 +814,13 @@ func TestRunKeepsStagingFolderWhenCommitFails(t *testing.T) {
 			VerifyWrites:        false,
 			RestoreMOVExtension: false,
 		},
-		Process: func(_ context.Context, _ string, stagingRoot string, progressCh chan<- fixer.Progress, processOptions fixer.ProcessOptions) error {
+		Process: func(_ context.Context, sourcePath string, stagingRoot string, progressCh chan<- fixer.Progress, processOptions fixer.ProcessOptions) error {
 			defer close(progressCh)
 			stagedPath := filepath.Join(stagingRoot, "IMG_0001.jpg")
 			if err := os.WriteFile(stagedPath, []byte("fixed"), 0o644); err != nil {
 				return err
 			}
-			writeStagingReport(t, processOptions.RuntimeRoot, fixer.ProcessRecord{
+			writeStagingReport(t, sourcePath, processOptions.RuntimeRoot, fixer.ProcessRecord{
 				SourceRelPath: "IMG_0001.jpg",
 				OutputPath:    filepath.Join(root, "outside", "IMG_0001.jpg"),
 				StagedPath:    stagedPath,
@@ -916,7 +918,9 @@ func TestRunSkipsSuccessfulManifestEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := manifest.Append(manifestEntryFor(item, output, statusCompleted)); err != nil {
+	entry := manifestEntryFor(item, output, statusCompleted)
+	entry.Summary = &fixer.RunReportSummary{TotalMedia: 1, OutputMedia: 1}
+	if err := manifest.Append(entry); err != nil {
 		t.Fatal(err)
 	}
 	if err := manifest.Close(); err != nil {
@@ -1091,36 +1095,36 @@ func writeTestZip(t *testing.T, path string, files map[string]string) {
 	}
 }
 
-func writeCleanReport(t *testing.T, outputPath string) {
+func writeCleanReport(t *testing.T, sourcePath, outputPath string) {
 	t.Helper()
-	writeReport(t, outputPath, fixer.RunReportSummary{
-		TotalMedia: 1,
-		Matched:    1,
+	writeReport(t, sourcePath, outputPath, fixer.RunReportSummary{
+		TotalMedia:  1,
+		OutputMedia: 1,
+		Matched:     1,
 	})
 }
 
-func writeReviewReport(t *testing.T, outputPath string) {
+func writeReviewReport(t *testing.T, sourcePath, outputPath string) {
 	t.Helper()
-	writeReport(t, outputPath, fixer.RunReportSummary{
-		TotalMedia:                   10,
-		OutputMedia:                  9,
-		Matched:                      4,
-		Unmatched:                    3,
-		Ambiguous:                    2,
-		SuspiciousDates:              1,
-		ConflictsFound:               1,
-		Errors:                       1,
-		MetadataVerificationFailures: 1,
+	writeReport(t, sourcePath, outputPath, fixer.RunReportSummary{
+		TotalMedia:      9,
+		OutputMedia:     9,
+		Matched:         4,
+		Unmatched:       3,
+		Ambiguous:       2,
+		SuspiciousDates: 1,
+		ConflictsFound:  1,
 	})
 }
 
-func writeReport(t *testing.T, outputPath string, summary fixer.RunReportSummary) {
+func writeReport(t *testing.T, sourcePath, outputPath string, summary fixer.RunReportSummary) {
 	t.Helper()
 	reportDir := filepath.Join(outputPath, ".gtf", "reports")
 	if err := os.MkdirAll(reportDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	report := fixer.RunReport{
+		SourceRoot: sourcePath,
 		StartedAt:  time.Now().UTC(),
 		FinishedAt: time.Now().UTC(),
 		OutputRoot: outputPath,
@@ -1168,13 +1172,14 @@ func assertNoTempDirs(t *testing.T, workDir string) {
 	}
 }
 
-func writeStagingReport(t *testing.T, runtimeRoot string, record fixer.ProcessRecord) {
+func writeStagingReport(t *testing.T, sourcePath, runtimeRoot string, record fixer.ProcessRecord) {
 	t.Helper()
 	reportDir := filepath.Join(runtimeRoot, ".gtf", "reports")
 	if err := os.MkdirAll(reportDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	report := fixer.RunReport{
+		SourceRoot: sourcePath,
 		StartedAt:  time.Now().UTC(),
 		FinishedAt: time.Now().UTC(),
 		OutputRoot: runtimeRoot,

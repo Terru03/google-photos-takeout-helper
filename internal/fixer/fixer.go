@@ -16,6 +16,9 @@ func Process(
 	progressCh chan<- Progress,
 	options ProcessOptions,
 ) error {
+	if progressCh != nil {
+		defer close(progressCh)
+	}
 	options = options.Normalized()
 
 	if err := ValidateProcessPaths(sourcePath, outputPath); err != nil {
@@ -54,8 +57,6 @@ func Process(
 		Log(LoggerInfo, "Total processing time: %s", time.Since(startTime).Round(time.Second))
 		ClearCache()
 	}()
-
-	defer close(progressCh)
 
 	if ctx.Err() != nil {
 		return ctx.Err()

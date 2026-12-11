@@ -155,6 +155,8 @@ func TestCleanupRequiresCurrentManifestAndUnchangedTarget(t *testing.T) {
 			t.Fatalf("unexpected cleanup decision for %+v", entry)
 		}
 	}
+	check(row, false)
+	row.Summary = &manifestSummary{TotalMedia: 1, OutputMedia: 1}
 	check(row, true)
 	review := row
 	review.Status = "completed_with_review"
@@ -162,7 +164,13 @@ func TestCleanupRequiresCurrentManifestAndUnchangedTarget(t *testing.T) {
 	check(review, false)
 	review.Summary.OutputMedia = 1
 	check(review, true)
+	review.Summary.TotalMedia = 2
+	check(review, false)
+	review.Summary.TotalMedia = 1
 	review.Summary.Errors = 1
+	check(review, false)
+	review.Summary.Errors = 0
+	review.Error = "write failed"
 	check(review, false)
 	old := row
 	old.ZipModified = old.ZipModified.Add(-time.Hour)

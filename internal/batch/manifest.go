@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/Terru03/google-photos-takeout-helper/internal/fixer"
 )
 
 const statusDryRun = "dry_run"
@@ -61,11 +63,15 @@ func (m *Manifest) Path() string {
 
 func (m *Manifest) AlreadySuccessful(item ZipItem) bool {
 	entry, ok := m.latest[item.Fingerprint]
-	// Older previews could record "completed" without producing a single file.
-	if entry.Summary != nil && entry.Summary.TotalMedia > 0 && entry.Summary.OutputMedia == 0 {
-		return false
-	}
-	return ok && entry.WorkflowVersion == currentWorkflowVersion && isSuccessfulStatus(entry.Status)
+	return ok && entry.WorkflowVersion == currentWorkflowVersion && isSuccessfulStatus(entry.Status) &&
+		entry.Error == "" && completeImport(entry.Summary)
+}
+
+// An old preview may count reused files alongside planned ones. Only an
+// output for every planned input, without write failures, permits a skip.
+func completeImport(s *fixer.RunReportSummary) bool {
+	return s != nil && s.TotalMedia > 0 && s.OutputMedia == s.TotalMedia &&
+		s.Errors == 0 && s.MetadataVerificationFailures == 0
 }
 
 func (m *Manifest) LegacySuccessfulCount(items []ZipItem) int {

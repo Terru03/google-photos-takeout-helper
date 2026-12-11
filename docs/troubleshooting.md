@@ -15,7 +15,7 @@ Keep the original ZIP, recovered target, state JSON and rescue log together. Avo
 
 The rescue process locks its target until it exits. If another writer is active, wait for it to finish. Each target needs its own checkpoint path, including when you supply `-state`. A lock protects a single target during rescue. Keep separate runner jobs in separate folders.
 
-The runner leaves recovered files in place if the batch summary reports processing errors, metadata verification failures or input media with zero outputs. Inspect the report and the recovered ZIP before retrying. A previous archived log or checkpoint also prevents replacement. Preserve both sets and check which run they belong to before using a fresh output folder. Each queue report and its runner log share a unique suffix.
+The runner keeps a recovered ZIP until the batch summary confirms an output for every planned file with no processing or verification errors. Inspect the report and the recovered ZIP before retrying. A previous archived log or checkpoint also prevents replacement. Preserve both sets and check which run they belong to before using a fresh output folder. Each queue report and its runner log share a unique suffix.
 
 Version 2 checkpoints record the source and target identities and a SHA-256 checksum of the recovery state and small samples of committed target data. This catches file swaps and sampled changes without rereading the entire ZIP. Edits outside the samples can go undetected. Keep the original archives until the recovered content has been verified.
 
@@ -149,6 +149,12 @@ If you intentionally want a fresh run:
 2. Or choose a new output folder.
 
 Do not delete `.gtf` during a run.
+
+## A ZIP runs again after a review
+
+A missing, empty or inconsistent summary, a write error or a failed metadata check keeps a ZIP eligible for retry. This also covers older previews that counted already imported files while leaving other files unwritten. A complete import with date warnings, unmatched JSON or ambiguous matches still resumes normally.
+
+Check the failed entry in `OUTPUT/.gtf/batch/manifest.jsonl` and resolve the reported error before rerunning. The next run checks individual files against saved hashes. It may create a numbered copy if the previous file cannot be verified. In interactive mode, choosing **yes** continues with the next ZIP while keeping the failure in the final count. Choosing **no** stops the queue.
 
 ## Interrupted runs
 

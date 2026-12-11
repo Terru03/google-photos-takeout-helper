@@ -198,17 +198,11 @@ func Run(ctx context.Context, options Options) (Result, error) {
 		})
 
 		status, err := runOneZip(ctx, options, item, manifest, drives, currentIndex, len(zips), completedBefore)
+		latestError := ""
 		if err != nil {
 			result.Failed++
+			latestError = err.Error()
 			fixer.Log(fixer.LoggerError, "ZIP failed: %s: %v", item.Path, err)
-			emitProgress(options, BatchProgress{
-				CurrentZip:   item.Path,
-				CurrentIndex: currentIndex,
-				Completed:    completedBefore + 1,
-				Total:        len(zips),
-				LatestError:  err.Error(),
-				ReportPath:   manifest.Path(),
-			})
 		} else if status == statusDryRun {
 			result.Planned++
 		} else if status == statusCompletedReview {
@@ -222,19 +216,26 @@ func Run(ctx context.Context, options Options) (Result, error) {
 			Completed:    completedBefore + 1,
 			Total:        len(zips),
 			ReportPath:   manifest.Path(),
-			LatestError:  "",
+			LatestError:  latestError,
 		})
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
 		if options.StopAfterCurrent != nil && options.StopAfterCurrent() {
+			result.Stopped = true
+			break
+		}
+		if err != nil && currentIndex < len(zips) && options.AskOnAmbiguous && options.Prompt != nil && !askContinue(options, err) {
 			result.Stopped = true
 			break
 		}
 	}
 
-	if result.Stopped {
-		return result, nil
-	}
 	if result.Failed > 0 {
 		return result, fmt.Errorf("%d ZIP file(s) failed; rerun to retry failed or interrupted ZIPs", result.Failed)
+	}
+	if result.Stopped {
+		return result, nil
 	}
 	if options.ProcessOptions.Normalized().AlbumMode == fixer.AlbumModeUniqueOnly {
 		fixer.Log(fixer.LoggerInfo, "Album cleanup: remove exact duplicates already present in timeline")
@@ -501,9 +502,15 @@ func runOneZip(
 	}
 	// latest.json can survive a failed report write. Never commit a different
 	// job's staged output or use a preview to certify a real import.
-	if (report.SourceRoot != "" && filepath.Clean(report.SourceRoot) != filepath.Clean(googlePhotosDir)) ||
+	if filepath.Clean(report.SourceRoot) != filepath.Clean(googlePhotosDir) ||
+		filepath.Clean(report.OutputRoot) != filepath.Clean(options.OutputDir) ||
 		report.Options.DryRun != processOptions.DryRun {
-		return "", finishFailedZip(manifest, processingEntry, options, reportPath, nil, fmt.Errorf("audit report does not match the current ZIP or dry-run mode"))
+		return "", finishFailedZip(manifest, processingEntry, options, reportPath, nil, fmt.Errorf("audit report does not match the current ZIP, output folder or dry-run mode"))
+	}
+	if !processOptions.DryRun && !completeImport(&report.Summary) {
+		s := report.Summary
+		problem := fmt.Errorf("incomplete import: %d/%d outputs, %d errors, %d verification failures", s.OutputMedia, s.TotalMedia, s.Errors, s.MetadataVerificationFailures)
+		return "", finishFailedZip(manifest, processingEntry, options, reportPath, report, problem)
 	}
 	if stagingRoot != "" {
 		fixer.Log(fixer.LoggerInfo, "Commit staged ZIP output: %s -> %s", stagingRoot, options.OutputDir)
@@ -583,9 +590,6 @@ func finishFailedZip(
 	}
 	if err := manifest.Append(entry); err != nil {
 		return err
-	}
-	if options.AskOnAmbiguous && options.Prompt != nil && askContinue(options, runErr) {
-		return nil
 	}
 	return runErr
 }

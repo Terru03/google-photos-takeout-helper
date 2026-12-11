@@ -43,6 +43,7 @@ type manifestEntry struct {
 	ZipSize     int64            `json:"zipSize"`
 	ZipModified time.Time        `json:"zipModified"`
 	Status      string           `json:"status"`
+	Error       string           `json:"error,omitempty"`
 	Summary     *manifestSummary `json:"summary,omitempty"`
 }
 
@@ -952,10 +953,13 @@ func manifestSuccessful(outputDir, zipPath string, target os.FileInfo) bool {
 	if scanner.Err() != nil || (latest.Status != "completed" && latest.Status != "completed_with_review") {
 		return false
 	}
-	// A review can mean harmless date warnings, but it can also hide failed
-	// writes or an older dry run recorded as a successful ZIP.
-	if s := latest.Summary; s != nil && (s.Errors > 0 || s.MetadataVerificationFailures > 0 ||
-		(s.TotalMedia > 0 && s.OutputMedia == 0)) {
+	// Older archived jobs can lack summaries. Never remove a live rescue
+	// without evidence for every input, including partially reused previews.
+	if latest.Error != "" || (target != nil && latest.Summary == nil) {
+		return false
+	}
+	if s := latest.Summary; s != nil && (s.Errors != 0 || s.MetadataVerificationFailures != 0 ||
+		s.TotalMedia <= 0 || s.OutputMedia != s.TotalMedia) {
 		return false
 	}
 	// An archived target no longer exists. For live cleanup, match the same
