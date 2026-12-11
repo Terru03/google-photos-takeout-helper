@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -869,16 +870,24 @@ func manifestSuccessful(outputDir string, zipPath string) bool {
 		return false
 	}
 	defer file.Close()
+	want := filepath.Clean(zipPath)
 	status := ""
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		var entry manifestEntry
-		if json.Unmarshal(scanner.Bytes(), &entry) == nil && strings.EqualFold(filepath.Clean(entry.ZipPath), filepath.Clean(zipPath)) {
+		// An unreadable update could supersede an earlier success. Never use
+		// a partial manifest as permission to remove the recovered archive.
+		if json.Unmarshal(scanner.Bytes(), &entry) != nil ||
+			strings.TrimSpace(entry.ZipPath) == "" || strings.TrimSpace(entry.Status) == "" {
+			return false
+		}
+		got := filepath.Clean(entry.ZipPath)
+		if got == want || (runtime.GOOS == "windows" && strings.EqualFold(got, want)) {
 			status = entry.Status
 		}
 	}
-	return status == "completed" || status == "completed_with_review"
+	return scanner.Err() == nil && (status == "completed" || status == "completed_with_review")
 }
 
 func copyFile(source string, target string) error {

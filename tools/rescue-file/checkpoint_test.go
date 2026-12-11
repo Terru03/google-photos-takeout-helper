@@ -11,6 +11,10 @@ import (
 
 type checkpointSyncFunc func() error
 
+func (f checkpointSyncFunc) ReadAt([]byte, int64) (int, error) {
+	return 0, errors.New("unexpected read")
+}
+
 func (f checkpointSyncFunc) Sync() error { return f() }
 
 func TestCheckpointDoesNotAdvanceOnTargetSyncFailure(t *testing.T) {
@@ -93,6 +97,9 @@ func TestCoarseStopAndResumeFromCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dst.Close()
+	if err := bindRescueFiles(state, "test-source", dst, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := dst.Truncate(info.Size()); err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +126,9 @@ func TestCoarseStopAndResumeFromCheckpoint(t *testing.T) {
 	state, resumed, err = loadOrMakeState(statePath, sourcePath, targetPath, info, 65536)
 	if err != nil || !resumed || state.Offset != 65536 {
 		t.Fatalf("resume failed: state=%+v resumed=%t err=%v", state, resumed, err)
+	}
+	if err := bindRescueFiles(state, "test-source", dst, true); err != nil {
+		t.Fatal(err)
 	}
 	stop.Store(false)
 	// A real file reader does not request another stop.

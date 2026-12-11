@@ -9,6 +9,22 @@ Start with the safest path:
 3. Read `OUTPUT/.gtf/reports/latest.txt`.
 4. Only run a write mode after the report looks reasonable.
 
+## A recovery checkpoint is rejected
+
+Keep the original ZIP, recovered target, state JSON and rescue log together. Avoid renaming, replacing or editing any of them while recovery is running. Run only one recovery process per target.
+
+Version 2 checkpoints record both file identities and a SHA-256 checksum of the recovery state and small samples of committed target data. This catches file swaps and sampled changes without rereading the entire ZIP. Edits outside the samples can go undetected. Keep the original archives until the recovered content has been verified.
+
+If a file identity or checksum differs, the runner defers that ZIP. Check the paths, volume and original file pair. If you cannot establish that the files belong together, use a new target path and retain the old recovery for inspection.
+
+Version 1 checkpoints predate file identity checks. Automatic recovery leaves them untouched. Only after independently verifying the source, target and checkpoint, back up the state and run the matching rescue tool once with the additional flag below. Supply the original `-state` path if you used a custom one.
+
+```sh
+rescue-file -source "original.zip" -target "original.recovered.zip" -accept-legacy-state
+```
+
+This upgrades the checkpoint in place and resumes recovery. The flag cannot prove that earlier writes reached disk and cannot bypass version 2 checks. Use the recovery runner and rescue tool from the same build.
+
 ## ExifTool not found
 
 Symptoms:

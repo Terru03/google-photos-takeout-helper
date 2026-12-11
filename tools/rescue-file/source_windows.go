@@ -15,7 +15,7 @@ type windowsRescueSource struct {
 	timeout time.Duration
 }
 
-func openRescueSource(path string, timeout time.Duration) (sourceReader, error) {
+func openRescueSource(path string, timeout time.Duration) (*windowsRescueSource, error) {
 	pathPtr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -34,6 +34,8 @@ func openRescueSource(path string, timeout time.Duration) (sourceReader, error) 
 	}
 	return &windowsRescueSource{handle: handle, timeout: timeout}, nil
 }
+
+func (source *windowsRescueSource) Fd() uintptr { return uintptr(source.handle) }
 
 func (source *windowsRescueSource) Close() error {
 	return windows.CloseHandle(source.handle)

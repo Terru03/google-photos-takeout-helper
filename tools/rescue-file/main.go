@@ -18,7 +18,8 @@ import (
 )
 
 const (
-	saveEvery = int64(256 * 1024 * 1024)
+	stateVersion = 2
+	saveEvery    = int64(256 * 1024 * 1024)
 )
 
 var errStopped = errors.New("stopped by user")
@@ -64,6 +65,9 @@ type rescueState struct {
 	SourceSize    int64       `json:"source_size"`
 	SourceModTime int64       `json:"source_mod_time"`
 	Target        string      `json:"target"`
+	SourceID      string      `json:"source_id,omitempty"`
+	TargetID      string      `json:"target_id,omitempty"`
+	Checksum      string      `json:"checksum,omitempty"`
 	Phase         string      `json:"phase"`
 	Offset        int64       `json:"offset"`
 	BlockSize     int64       `json:"block_size"`
@@ -87,6 +91,7 @@ func main() {
 	sourceArg := flag.String("source", "", "source file")
 	targetArg := flag.String("target", "", "target file")
 	stateArg := flag.String("state", "", "state file")
+	acceptLegacy := flag.Bool("accept-legacy-state", false, "upgrade a manually verified version 1 checkpoint and target")
 	reverseArg := flag.Bool("reverse", false, "copy remaining bytes from end to front")
 	readTimeoutArg := flag.Duration("read-timeout", 5*time.Second, "max time for one source read")
 	coarseBlockArg := flag.String("coarse-block", blocksize.Default, "first-pass read size, 64K to 1G (use 64K for badly damaged disks)")
@@ -105,9 +110,6 @@ func main() {
 	check(err)
 	target, err := filepath.Abs(*targetArg)
 	check(err)
-	if strings.EqualFold(source, target) {
-		fail("source and target must differ")
-	}
 
 	statePath := *stateArg
 	if statePath == "" {
@@ -116,6 +118,7 @@ func main() {
 	statePath, err = filepath.Abs(statePath)
 	check(err)
 	logPath := target + ".rescue.log"
+	check(checkRescuePaths(source, target, statePath, logPath))
 
 	sourceInfo, err := os.Stat(source)
 	check(err)
@@ -129,15 +132,14 @@ func main() {
 
 	state, resumed, err := loadOrMakeState(statePath, source, target, sourceInfo, blocks.coarse)
 	check(err)
-	if *reverseArg {
-		if state.Phase != "coarse" && state.Phase != "reverse" {
-			fail("reverse can start only during coarse phase")
-		}
-		if state.Phase == "coarse" {
-			state.Phase = "reverse"
-			state.ReverseOffset = state.SourceSize
-		}
+	if *reverseArg && state.Phase != "coarse" && state.Phase != "reverse" {
+		fail("reverse can start only during coarse phase")
 	}
+	if resumed && state.Version == 1 && !*acceptLegacy {
+		fail("version 1 checkpoint lacks file identity, verify the original pair before using -accept-legacy-state")
+	}
+	sourceID, err := rescueID(src)
+	check(err)
 
 	var dst *os.File
 	if resumed {
@@ -156,8 +158,14 @@ func main() {
 	if resumed && targetInfo.Size() != sourceInfo.Size() {
 		fail("target size does not match saved state")
 	}
+	check(bindRescueFiles(state, sourceID, dst, resumed))
 	if !resumed {
 		check(dst.Truncate(sourceInfo.Size()))
+	}
+	// Validate the original checkpoint before switching direction.
+	if *reverseArg && state.Phase == "coarse" {
+		state.Phase = "reverse"
+		state.ReverseOffset = state.SourceSize
 	}
 	check(saveState(statePath, state, dst))
 
@@ -200,7 +208,7 @@ func main() {
 	if state.Phase != "done" {
 		fail("rescue exited without reaching the done phase")
 	}
-	check(saveState(statePath, state, dst))
+	// The last refinement already published the durable done checkpoint.
 	logLine(logFile, "done final_bad_ranges=%d final_bad_bytes=%d", len(state.FinalBad), sumRanges(state.FinalBad))
 
 	fmt.Printf("DONE target=%s\n", target)
@@ -435,7 +443,7 @@ func loadOrMakeState(path, source, target string, sourceInfo os.FileInfo, coarse
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return &rescueState{
-			Version:       1,
+			Version:       stateVersion,
 			Source:        source,
 			SourceSize:    sourceInfo.Size(),
 			SourceModTime: sourceInfo.ModTime().UnixNano(),
@@ -452,12 +460,27 @@ func loadOrMakeState(path, source, target string, sourceInfo os.FileInfo, coarse
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, false, err
 	}
-	if state.Version != 1 ||
-		!strings.EqualFold(state.Source, source) ||
-		!strings.EqualFold(state.Target, target) ||
+	if (state.Version != 1 && state.Version != stateVersion) ||
+		!sameRescuePath(state.Source, source) ||
+		!sameRescuePath(state.Target, target) ||
 		state.SourceSize != sourceInfo.Size() ||
 		state.SourceModTime != sourceInfo.ModTime().UnixNano() {
 		return nil, false, errors.New("saved state does not match source and target")
+	}
+	if state.Version == 1 {
+		// All fields, including zero cursors, were emitted by the v1 writer.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return nil, false, err
+		}
+		for _, key := range []string{"offset", "reverse_offset", "range_index", "range_offset", "source_size", "source_mod_time", "ranges", "next_ranges", "final_bad_ranges"} {
+			if _, ok := fields[key]; !ok {
+				return nil, false, fmt.Errorf("incomplete legacy state: missing %s", key)
+			}
+		}
+		if state.SourceID != "" || state.TargetID != "" || state.Checksum != "" {
+			return nil, false, errors.New("unexpected file identity in legacy checkpoint")
+		}
 	}
 	if err := validateState(&state); err != nil {
 		return nil, false, fmt.Errorf("invalid saved state: %w", err)
