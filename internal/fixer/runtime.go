@@ -1,12 +1,30 @@
 package fixer
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"runtime/debug"
 	"strings"
+	"time"
 )
+
+const toolProbeTimeout = 30 * time.Second
+
+// A stalled version or help command must not block the recovery queue before
+// processing starts. Limit pipe draining if a wrapper leaves a child running.
+func probeTool(timeout time.Duration, path, flag string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := newHiddenCommandContext(ctx, path, flag)
+	cmd.WaitDelay = 2 * time.Second
+	output, err := cmd.CombinedOutput()
+	if err != nil && ctx.Err() != nil {
+		return output, fmt.Errorf("tool check timed out after %s: %w", timeout, ctx.Err())
+	}
+	return output, err
+}
 
 var exifToolVersionPattern = regexp.MustCompile(`^\d+(\.\d+)+$`)
 
@@ -52,7 +70,7 @@ func DetectExifTool() (*ExifToolInfo, error) {
 		return nil, fmt.Errorf("ExifTool is required for metadata, verification, and MOV restoration. Install it or use a bundled release: %w", err)
 	}
 
-	output, err := newHiddenCommand(path, "-ver").CombinedOutput()
+	output, err := probeTool(toolProbeTimeout, path, "-ver")
 	if err != nil {
 		return nil, fmt.Errorf("ExifTool was found at %s but could not be executed: %w: %s", path, err, strings.TrimSpace(string(output)))
 	}

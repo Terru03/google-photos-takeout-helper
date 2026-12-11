@@ -228,11 +228,16 @@ func backfillRecord(
 		}
 		metadataResult.MetadataWritten = metadataResult.MetadataWritten || xmpResult.MetadataWritten
 		metadataResult.UsedXMPSidecar = xmpResult.UsedXMPSidecar
+		metadataResult.XMPHash = xmpResult.XMPHash
 		if len(metadataResult.Conflicts) == 0 {
 			metadataResult.Conflicts = xmpResult.Conflicts
 		}
 	}
 
+	record.OutputHash, err = HashFile(tempPath)
+	if err != nil {
+		return record, fmt.Errorf("hash updated output: %w", err)
+	}
 	if strings.EqualFold(filepath.Clean(currentPath), filepath.Clean(desiredPath)) {
 		if err := os.Rename(tempPath, currentPath); err != nil {
 			return record, fmt.Errorf("replace output: %w", err)
@@ -254,6 +259,8 @@ func backfillRecord(
 	}
 
 	record.SidecarPath = plan.SidecarPath
+	record.SidecarHash = plan.Metadata.sidecarHash
+	record.setMetadataOptions(options)
 	record.MatchStatus = MatchStatusMatched
 	record.MatchStrategy = plan.MatchStrategy
 	record.MatchCandidates = plan.MatchCandidates
@@ -263,6 +270,7 @@ func backfillRecord(
 	record.MetadataWritten = metadataResult.MetadataWritten
 	record.MetadataVerified = options.VerifyWrites && metadataResult.MetadataWritten && !metadataResult.UsedXMPSidecar
 	record.UsedXMPSidecar = metadataResult.UsedXMPSidecar
+	record.XMPHash = metadataResult.XMPHash
 	record.Conflicts = metadataResult.Conflicts
 	record.Error = ""
 	record.UpdatedAt = time.Now().UTC()

@@ -244,7 +244,10 @@ func TestRecoveryRunnerHelperProcess(t *testing.T) {
 func helperCommand(t *testing.T, mode string) *exec.Cmd {
 	t.Helper()
 	command := exec.Command(os.Args[0], "-test.run=TestRecoveryRunnerHelperProcess")
-	command.Env = append(os.Environ(), "GTF_RUNNER_HELPER="+mode)
+	// The race detector normally waits a second at exit, longer than this
+	// helper's stall threshold. Keep race checks enabled without that pause.
+	command.Env = append(os.Environ(), "GTF_RUNNER_HELPER="+mode,
+		"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
 	return command
 }
 
@@ -291,5 +294,31 @@ func TestValidateBlockFlags(t *testing.T) {
 		if err := validateBlockFlags(&bad); err == nil {
 			t.Fatalf("invalid block flags accepted: %#v", bad)
 		}
+	}
+}
+
+func TestStopAfterRetainsPendingRetries(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			jobs := []zipJob{{Source: "first"}, {Source: "second"}, {Source: "third"}}
+			result, err := runDeferredQueue(t.Context(), ioDiscard{}, jobs, limit,
+				func(_ context.Context, job zipJob) error {
+					if job.Source != "third" && job.Attempt == 1 {
+						return fmt.Errorf("%w: first failure", errDeferZip)
+					}
+					return nil
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Processed != limit || len(result.Deferred) != 3-limit {
+				t.Fatalf("lost deferred jobs: %+v", result)
+			}
+			for i, job := range result.Deferred {
+				if job.Source != jobs[i+limit-1].Source || job.LastError == "" || job.Attempt != 2 {
+					t.Fatalf("unexpected pending retry: %+v", job)
+				}
+			}
+		})
 	}
 }

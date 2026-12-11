@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const statusDryRun = "dry_run"
+
 type Manifest struct {
 	path   string
 	file   *os.File
@@ -59,6 +61,10 @@ func (m *Manifest) Path() string {
 
 func (m *Manifest) AlreadySuccessful(item ZipItem) bool {
 	entry, ok := m.latest[item.Fingerprint]
+	// Older previews could record "completed" without producing a single file.
+	if entry.Summary != nil && entry.Summary.TotalMedia > 0 && entry.Summary.OutputMedia == 0 {
+		return false
+	}
 	return ok && entry.WorkflowVersion == currentWorkflowVersion && isSuccessfulStatus(entry.Status)
 }
 

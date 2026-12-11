@@ -129,3 +129,93 @@ func TestCleanupDuplicateAlbumFilesDryRunDoesNotRemoveFiles(t *testing.T) {
 		t.Fatal("dry run should not remove album file")
 	}
 }
+
+func TestAlbumCleanupChecksSavedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name, timelineXMP, albumXMP string
+		remove                      bool
+	}{
+		{"different media", "", "", false},
+		{"different XMP", "abc", "xyz", false},
+		{"album-only XMP", "", "xyz", false},
+		{"matching XMP", "abc", "abc", true},
+		{"added XMP", "abc", "abc", false},
+		{"changed XMP", "abc", "abc", false},
+		{"changed saved media", "", "", false},
+		{"hard link", "", "", true},
+		{"shared flat path", "", "", false},
+		{"linked album directory", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := t.TempDir()
+			timeline := filepath.Join(output, "flat.jpg")
+			albumDir := filepath.Join(output, "Trip")
+			if tc.name == "linked album directory" {
+				if err := os.Symlink(t.TempDir(), albumDir); err != nil {
+					t.Skip(err)
+				}
+			} else if err := os.Mkdir(albumDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			album := filepath.Join(albumDir, "photo.jpg")
+			writeTestFile(t, timeline, "original")
+			switch tc.name {
+			case "different media":
+				writeTestFile(t, album, "modified")
+			case "hard link":
+				if err := os.Link(timeline, album); err != nil {
+					t.Skip(err)
+				}
+			case "shared flat path":
+				album = timeline
+			default:
+				writeTestFile(t, album, "original")
+			}
+			if tc.timelineXMP != "" {
+				writeTestFile(t, timeline+".xmp", tc.timelineXMP)
+			}
+			if tc.albumXMP != "" {
+				writeTestFile(t, album+".xmp", tc.albumXMP)
+			}
+			store, err := OpenStateStore(filepath.Join(output, ".gtf", "state.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rel, path := range map[string]string{"Photos from 2024/photo.jpg": timeline, "Trip/photo.jpg": album} {
+				record := ProcessRecord{SourceRelPath: rel, SourceHash: "same", OutputPath: path, Status: OperationCopied}
+				record.OutputHash, err = HashFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if FileExists(path+".xmp") && tc.name != "added XMP" {
+					record.XMPHash, err = HashFile(path + ".xmp")
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.name == "changed saved media" {
+					record.OutputHash = "old"
+				}
+				if tc.name == "changed XMP" {
+					record.XMPHash = "old"
+				}
+				if err := store.Put(record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			result, err := CleanupDuplicateAlbumFiles(output, ProcessOptions{AlbumMode: AlbumModeUniqueOnly})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !FileExists(timeline) || FileExists(album) == tc.remove || (result.DuplicateFilesRemoved == 1) != tc.remove {
+				t.Fatalf("unexpected album cleanup: %+v", result)
+			}
+			if FileExists(album+".xmp") != (tc.albumXMP != "" && !tc.remove) || FileExists(timeline+".xmp") != (tc.timelineXMP != "") {
+				t.Fatal("unexpected sidecar deletion")
+			}
+		})
+	}
+}

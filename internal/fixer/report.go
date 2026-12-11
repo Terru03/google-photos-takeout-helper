@@ -203,6 +203,14 @@ func (r *RunReport) CanDeleteSourceRoot() (bool, string) {
 			r.Summary.Errors,
 		)
 	}
+	if len(r.Records) == 0 {
+		return false, "kept input because no media was verified"
+	}
+	for _, record := range r.Records {
+		if record.ResumeInvalidated {
+			return false, fmt.Sprintf("kept input because the previous import could not be verified for %s", record.SourceRelPath)
+		}
+	}
 	return true, ""
 }
 

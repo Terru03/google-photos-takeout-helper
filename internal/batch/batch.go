@@ -88,7 +88,12 @@ func Run(ctx context.Context, options Options) (Result, error) {
 		}
 	}
 
-	manifest, err := OpenManifest(manifestPath(options.OutputDir))
+	// Keep even pending and failed preview records out of the import history.
+	history := manifestPath(options.OutputDir)
+	if options.ProcessOptions.DryRun {
+		history = filepath.Join(filepath.Dir(history), "dry-run.jsonl")
+	}
+	manifest, err := OpenManifest(history)
 	if err != nil {
 		return Result{}, err
 	}
@@ -183,15 +188,15 @@ func Run(ctx context.Context, options Options) (Result, error) {
 			continue
 		}
 
+		completedBefore := result.Processed + result.CompletedWithReview + result.Planned + result.Skipped + result.Failed
 		emitProgress(options, BatchProgress{
 			CurrentZip:   item.Path,
 			CurrentIndex: currentIndex,
-			Completed:    result.Processed + result.CompletedWithReview + result.Skipped + result.Failed,
+			Completed:    completedBefore,
 			Total:        len(zips),
 			ReportPath:   manifest.Path(),
 		})
 
-		completedBefore := result.Processed + result.CompletedWithReview + result.Skipped + result.Failed
 		status, err := runOneZip(ctx, options, item, manifest, drives, currentIndex, len(zips), completedBefore)
 		if err != nil {
 			result.Failed++
@@ -199,11 +204,13 @@ func Run(ctx context.Context, options Options) (Result, error) {
 			emitProgress(options, BatchProgress{
 				CurrentZip:   item.Path,
 				CurrentIndex: currentIndex,
-				Completed:    result.Processed + result.CompletedWithReview + result.Skipped + result.Failed,
+				Completed:    completedBefore + 1,
 				Total:        len(zips),
 				LatestError:  err.Error(),
 				ReportPath:   manifest.Path(),
 			})
+		} else if status == statusDryRun {
+			result.Planned++
 		} else if status == statusCompletedReview {
 			result.CompletedWithReview++
 		} else {
@@ -212,7 +219,7 @@ func Run(ctx context.Context, options Options) (Result, error) {
 		emitProgress(options, BatchProgress{
 			CurrentZip:   item.Path,
 			CurrentIndex: currentIndex,
-			Completed:    result.Processed + result.CompletedWithReview + result.Skipped + result.Failed,
+			Completed:    completedBefore + 1,
 			Total:        len(zips),
 			ReportPath:   manifest.Path(),
 			LatestError:  "",
@@ -244,7 +251,7 @@ func Run(ctx context.Context, options Options) (Result, error) {
 			cleanup.ReportPath,
 		)
 	}
-	if options.ProcessOptions.CreateMotionPhotos {
+	if options.ProcessOptions.ShouldMergeMotionPhotos() {
 		fixer.Log(fixer.LoggerInfo, "Phase 2: merge motion photos in final library")
 		mergeReport, mergeErr := fixer.MergeMotionLibrary(ctx, fixer.MotionMergeOptions{
 			LibraryRoot: options.OutputDir,
@@ -299,6 +306,10 @@ func normalizeOptions(options Options) Options {
 	}
 	options.ProcessOptions = options.ProcessOptions.Normalized()
 	options.ProcessOptions.DeleteSourceAfterSuccess = false
+	if options.ProcessOptions.DryRun {
+		// No media should be staged or committed during an audit.
+		options.StagingOutputDir = ""
+	}
 	return options
 }
 
@@ -488,6 +499,12 @@ func runOneZip(
 	if reportErr != nil {
 		return "", finishFailedZip(manifest, processingEntry, options, reportPath, report, reportErr)
 	}
+	// latest.json can survive a failed report write. Never commit a different
+	// job's staged output or use a preview to certify a real import.
+	if (report.SourceRoot != "" && filepath.Clean(report.SourceRoot) != filepath.Clean(googlePhotosDir)) ||
+		report.Options.DryRun != processOptions.DryRun {
+		return "", finishFailedZip(manifest, processingEntry, options, reportPath, nil, fmt.Errorf("audit report does not match the current ZIP or dry-run mode"))
+	}
 	if stagingRoot != "" {
 		fixer.Log(fixer.LoggerInfo, "Commit staged ZIP output: %s -> %s", stagingRoot, options.OutputDir)
 		emitProgress(options, BatchProgress{
@@ -513,13 +530,18 @@ func runOneZip(
 
 	entry := processingEntry
 	entry.Status = completedStatusForReport(report)
+	if processOptions.DryRun {
+		entry.Status = statusDryRun
+	}
 	entry.EndTime = time.Now().UTC()
 	entry.ReportPath = reportPath
 	entry.Summary = &report.Summary
 	if err := manifest.Append(entry); err != nil {
 		return "", err
 	}
-	if entry.Status == statusCompletedReview {
+	if entry.Status == statusDryRun {
+		fixer.Log(fixer.LoggerInfo, "Planned ZIP: %s", item.Name)
+	} else if entry.Status == statusCompletedReview {
 		fixer.Log(fixer.LoggerWarn, "Finished ZIP with review items: %s", item.Name)
 	} else {
 		fixer.Log(fixer.LoggerInfo, "Finished ZIP: %s", item.Name)

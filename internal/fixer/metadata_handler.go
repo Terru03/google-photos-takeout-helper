@@ -2,6 +2,7 @@ package fixer
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -32,6 +33,7 @@ type takeoutGeoData struct {
 }
 
 type imageMetadata struct {
+	sidecarHash    string
 	Title          string           `json:"title"`
 	Description    string           `json:"description"`
 	CreationTime   takeoutTimestamp `json:"creationTime"`
@@ -72,6 +74,7 @@ type MetadataExpectation struct {
 }
 
 type MetadataApplyResult struct {
+	XMPHash         string
 	MetadataWritten bool
 	MetadataPlan    MetadataExpectation
 	Conflicts       []MetadataFieldConflict
@@ -139,7 +142,16 @@ func ReadJSONMetadata(jsonPath string) (imageMetadata, error) {
 		return data, err
 	}
 
-	return data, json.Unmarshal(byteValue, &data)
+	return decodeSidecar(byteValue)
+}
+
+func decodeSidecar(body []byte) (imageMetadata, error) {
+	var data imageMetadata
+	if err := json.Unmarshal(body, &data); err != nil {
+		return data, err
+	}
+	data.sidecarHash = fmt.Sprintf("%x", sha256.Sum256(body))
+	return data, nil
 }
 
 func getExifToolPath() string {
@@ -396,10 +408,12 @@ func WriteMetadataXMPSidecar(filePath string, meta imageMetadata, policy Conflic
 	}
 
 	sidecarPath := filePath + ".xmp"
-	if err := os.WriteFile(sidecarPath, []byte(renderXMPPacket(plan)), 0o644); err != nil {
+	packet := []byte(renderXMPPacket(plan))
+	if err := os.WriteFile(sidecarPath, packet, 0o644); err != nil {
 		return result, err
 	}
 
+	result.XMPHash = fmt.Sprintf("%x", sha256.Sum256(packet))
 	result.MetadataWritten = true
 	result.MetadataPlan = plan.expectation()
 	return result, nil

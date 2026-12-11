@@ -176,6 +176,16 @@ func TestPreflightWarnsWhenMotionPhotoToolIsMissing(t *testing.T) {
 	if !motionWarningFound {
 		t.Fatalf("expected MotionPhoto2 warning, got %#v", report.Warnings)
 	}
+	preview, err := Preflight(Options{
+		ZipRoots: []string{zipRoot}, WorkDir: work, OutputDir: output, SafetyMarginBytes: 1,
+		ProcessOptions: fixer.ProcessOptions{CreateMotionPhotos: true, DryRun: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.MotionMergeEnabled || strings.Contains(strings.Join(preview.Warnings, " "), "MotionPhoto2") {
+		t.Fatalf("preview requested MotionPhoto2: %+v", preview)
+	}
 	assertNoTempDirs(t, work)
 }
 
@@ -1093,6 +1103,7 @@ func writeReviewReport(t *testing.T, outputPath string) {
 	t.Helper()
 	writeReport(t, outputPath, fixer.RunReportSummary{
 		TotalMedia:                   10,
+		OutputMedia:                  9,
 		Matched:                      4,
 		Unmatched:                    3,
 		Ambiguous:                    2,

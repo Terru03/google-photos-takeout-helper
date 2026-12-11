@@ -89,7 +89,7 @@ func Process(
 		return err
 	}
 
-	stateStore, err := OpenStateStore(filepath.Join(runtimePaths.StateDir, "state.jsonl"))
+	stateStore, err := openStateStore(filepath.Join(runtimePaths.StateDir, "state.jsonl"), options.DryRun)
 	if err != nil {
 		return err
 	}
@@ -125,8 +125,10 @@ func Process(
 		}
 
 		record, suspiciousDates := processPlanToRoots(outputPath, finalOutputRoot, plan, options, stateStore)
-		if err := stateStore.Put(record); err != nil {
-			Log(LoggerError, "Failed to persist state for %s: %v", plan.RelativePath, err)
+		if !options.DryRun {
+			if err := stateStore.Put(record); err != nil {
+				return fmt.Errorf("persist processing state for %s: %w", plan.RelativePath, err)
+			}
 		}
 		report.Add(record)
 		report.AddSuspiciousDates(suspiciousDates)
@@ -219,14 +221,6 @@ func processPlanToRoots(
 		return record, nil
 	}
 
-	if previous, ok := stateStore.GetForSource(options.SourceID, plan.RelativePath); ok && previous.Successful() &&
-		strings.EqualFold(filepath.Clean(previous.OutputPath), filepath.Clean(finalDestPath)) &&
-		previous.OutputPath != "" && FileExists(previous.OutputPath) {
-		previous.Status = OperationSkippedResume
-		previous.UpdatedAt = time.Now().UTC()
-		return previous, detectSuspiciousDates(plan, previous.OutputPath)
-	}
-
 	sourceInfo, err := os.Stat(plan.SourcePath)
 	if err != nil {
 		record.Status = OperationError
@@ -242,21 +236,31 @@ func processPlanToRoots(
 		return record, nil
 	}
 	record.SourceHash = sourceHash
+	record.OutputHash = sourceHash
+	record.setMetadataOptions(options)
+	if plan.Metadata != nil {
+		record.SidecarHash = plan.Metadata.sidecarHash
+	}
 
-	if existingHash, samePath := existingFileHash(finalDestPath); samePath {
-		if existingHash == sourceHash {
-			record.OutputPath = finalDestPath
-			record.Status = OperationSkippedExisting
+	if previous, ok := stateStore.GetForSource(options.SourceID, plan.RelativePath); ok && previous.Successful() {
+		if record.resumeFrom(previous, finalDestPath) {
 			return record, detectSuspiciousDates(plan, record.OutputPath)
 		}
-		finalDestPath = makeUniqueAcrossRoots(finalDestPath, finalOutputRoot, workingOutputRoot)
-		workingDestPath, err = mapOutputPath(finalOutputRoot, workingOutputRoot, finalDestPath)
-		if err != nil {
-			record.Status = OperationError
-			record.Error = err.Error()
-			return record, nil
+		record.ResumeInvalidated = true
+		Log(LoggerWarn, "Cannot verify previous import for %s, keeping input", plan.RelativePath)
+	}
+
+	if outputOccupied(finalDestPath) || (workingDestPath != finalDestPath && outputOccupied(workingDestPath)) {
+		if matchesFileHash(finalDestPath, sourceHash) {
+			// A raw byte match does not prove the metadata step ever ran.
+			if record.MetadataMode == MetadataOutputNone || plan.MatchStatus != MatchStatusMatched {
+				record.OutputPath = finalDestPath
+				record.Status = OperationSkippedExisting
+				return record, detectSuspiciousDates(plan, record.OutputPath)
+			}
+			record.ResumeInvalidated = true
 		}
-	} else if FileExists(workingDestPath) {
+		record.RequestedOutput = finalDestPath
 		finalDestPath = makeUniqueAcrossRoots(finalDestPath, finalOutputRoot, workingOutputRoot)
 		workingDestPath, err = mapOutputPath(finalOutputRoot, workingOutputRoot, finalDestPath)
 		if err != nil {
@@ -268,13 +272,14 @@ func processPlanToRoots(
 
 	suspiciousDates := detectSuspiciousDates(plan, finalDestPath)
 
-	if options.Deduplicate {
+	if options.Deduplicate && !record.ResumeInvalidated {
 		if canonical, ok := stateStore.CanonicalByHash(sourceHash); ok &&
-			canonical.OutputPath != "" &&
 			!strings.EqualFold(filepath.Clean(canonical.OutputPath), filepath.Clean(finalDestPath)) &&
-			(FileExists(canonical.OutputPath) || FileExists(canonical.StagedPath)) {
+			record.canReuseMediaFrom(canonical) &&
+			canonical.verifiedDuplicate(workingOutputRoot, finalOutputRoot) {
 			record.OutputPath = finalDestPath
 			record.DuplicateOf = canonical.OutputPath
+			record.OutputHash = canonical.expectedOutputHash()
 
 			if options.DryRun {
 				record.Status = OperationDryRun
@@ -297,11 +302,19 @@ func processPlanToRoots(
 			} else {
 				record.Status = OperationHardlinked
 			}
+			if record.Status != OperationError && options.WriteMetadata && plan.MatchStatus == MatchStatusMatched {
+				record.MetadataVerified = canonical.MetadataVerified
+				record.MetadataWritten = canonical.MetadataWritten
+				record.Conflicts = canonical.Conflicts
+			}
 			if record.Status != OperationError && options.WriteXMPSidecars && plan.MatchStatus == MatchStatusMatched && plan.Metadata != nil {
 				metadataResult, err := WriteMetadataXMPSidecar(workingDestPath, *plan.Metadata, options.ConflictPolicy)
-				record.Conflicts = metadataResult.Conflicts
-				record.MetadataWritten = metadataResult.MetadataWritten
+				if len(record.Conflicts) == 0 {
+					record.Conflicts = metadataResult.Conflicts
+				}
+				record.MetadataWritten = record.MetadataWritten || metadataResult.MetadataWritten
 				record.UsedXMPSidecar = metadataResult.UsedXMPSidecar
+				record.XMPHash = metadataResult.XMPHash
 				if err != nil {
 					record.Error = joinProblem(record.Error, fmt.Sprintf("XMP sidecar write failed: %v", err))
 				}
@@ -350,6 +363,7 @@ func processPlanToRoots(
 				} else if fallbackResult.MetadataWritten {
 					record.MetadataWritten = true
 					record.UsedXMPSidecar = true
+					record.XMPHash = fallbackResult.XMPHash
 					if len(record.Conflicts) == 0 {
 						record.Conflicts = fallbackResult.Conflicts
 					}
@@ -378,6 +392,7 @@ func processPlanToRoots(
 			}
 			record.MetadataWritten = record.MetadataWritten || metadataResult.MetadataWritten
 			record.UsedXMPSidecar = metadataResult.UsedXMPSidecar
+			record.XMPHash = metadataResult.XMPHash
 			if err != nil {
 				record.Error = joinProblem(record.Error, fmt.Sprintf("XMP sidecar write failed: %v", err))
 			}
@@ -387,6 +402,14 @@ func processPlanToRoots(
 	switch {
 	case record.MetadataWritten:
 		record.Status = OperationCopiedWithMetadata
+		// Embedded metadata changes the media bytes, unlike a separate XMP file.
+		if options.WriteMetadata {
+			record.OutputHash, err = HashFile(workingDestPath)
+			if err != nil {
+				record.Status = OperationError
+				record.Error = joinProblem(record.Error, fmt.Sprintf("hash repaired output: %v", err))
+			}
+		}
 	case options.WriteMetadata || options.WriteXMPSidecars:
 		record.Status = OperationCopiedWithoutMeta
 	default:
@@ -424,21 +447,19 @@ func makeUniqueAcrossRoots(path string, finalRoot string, workingRoot string) st
 		if err != nil {
 			continue
 		}
-		if !FileExists(candidate) && !FileExists(workingCandidate) {
+		if !outputOccupied(candidate) && !outputOccupied(workingCandidate) {
 			return candidate
 		}
 	}
 }
 
-func existingFileHash(path string) (string, bool) {
-	if !FileExists(path) {
-		return "", false
+func outputOccupied(path string) bool {
+	// A dangling link or a surviving sidecar must not be overwritten.
+	if _, err := os.Lstat(path); err == nil {
+		return true
 	}
-	hash, err := HashFile(path)
-	if err != nil {
-		return "", true
-	}
-	return hash, true
+	_, err := os.Lstat(path + ".xmp")
+	return err == nil
 }
 
 func resolveOutputName(plan MediaPlan, options ProcessOptions) string {

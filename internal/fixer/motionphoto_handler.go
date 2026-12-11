@@ -109,7 +109,7 @@ func DetectMotionPhotoTool() (*MotionPhotoToolInfo, error) {
 }
 
 func validateMotionPhotoTool(path string) error {
-	output, err := newHiddenCommand(path, "--help").CombinedOutput()
+	output, err := probeTool(toolProbeTimeout, path, "--help")
 	if err != nil {
 		return fmt.Errorf("MotionPhoto2 was found at %s but could not run --help: %w: %s", path, err, strings.TrimSpace(string(output)))
 	}
@@ -122,7 +122,7 @@ func validateMotionPhotoTool(path string) error {
 
 func ValidateMotionPhotoDependencies(options ProcessOptions) (*MotionPhotoToolInfo, error) {
 	options = options.Normalized()
-	if !options.CreateMotionPhotos || options.DryRun {
+	if !options.ShouldMergeMotionPhotos() {
 		return nil, nil
 	}
 

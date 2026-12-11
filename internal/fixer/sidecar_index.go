@@ -1,7 +1,6 @@
 package fixer
 
 import (
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -30,8 +29,7 @@ func (index *SidecarIndex) AddJSON(relativePath string, displayPath string, body
 		return fmt.Errorf("sidecar path is not JSON: %s", relativePath)
 	}
 
-	var metadata imageMetadata
-	metadataErr := json.Unmarshal(body, &metadata)
+	metadata, metadataErr := decodeSidecar(body)
 	candidate := folderSidecarCandidate{
 		path:      strings.TrimSpace(displayPath),
 		name:      filepath.Base(relativePath),

@@ -7,6 +7,6 @@ import (
 	"time"
 )
 
-func openRescueSource(path string, _ time.Duration) (sourceReader, error) {
+func openRescueSource(path string, _ time.Duration) (*os.File, error) {
 	return os.Open(path)
 }
