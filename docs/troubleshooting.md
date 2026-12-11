@@ -133,7 +133,11 @@ Fix:
 
 ## Run resumed instead of rewriting files
 
-That is expected when `OUTPUT/.gtf/state.jsonl` already contains successful records for the same source file and output path.
+Folder imports check the current media, matched JSON and saved output against SHA-256 hashes in `OUTPUT/.gtf/state.jsonl`. Embedded metadata can change the saved bytes, so the output has its own hash. If an earlier import cannot be verified, the app keeps the input folder for that run and preserves existing files. A fresh copy may have a numbered name. This can also happen once with older records that lack hashes.
+
+With `--delete-source`, the app checks the files again before cleanup. Changed or missing files, unprocessed albums and other unrecognised files keep the folder in place. See the cleanup reason in `OUTPUT/.gtf/reports/latest.json`. Keep the folders idle throughout processing and keep an independent backup.
+
+Folder previews (`--dry-run` and Audit Only) skip Motion Photo merging even when it is enabled. They still write logs and audit reports.
 
 If you intentionally want a fresh run:
 

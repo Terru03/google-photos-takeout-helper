@@ -66,6 +66,10 @@ func DefaultProcessOptions() ProcessOptions {
 	}
 }
 
+func (o ProcessOptions) ShouldMergeMotionPhotos() bool {
+	return o.CreateMotionPhotos && !o.DryRun
+}
+
 func (o ProcessOptions) Normalized() ProcessOptions {
 	if o.ConflictPolicy == "" {
 		o.ConflictPolicy = ConflictPreferJSON
@@ -222,6 +226,11 @@ type ProcessRecord struct {
 	SourcePath         string                  `json:"sourcePath"`
 	SourceRelPath      string                  `json:"sourceRelPath"`
 	SourceHash         string                  `json:"sourceHash,omitempty"`
+	SidecarHash        string                  `json:"sidecarHash,omitempty"`
+	OutputHash         string                  `json:"outputHash,omitempty"`
+	XMPHash            string                  `json:"xmpHash,omitempty"`
+	RequestedOutput    string                  `json:"requestedOutput,omitempty"`
+	ResumeInvalidated  bool                    `json:"resumeInvalidated,omitempty"`
 	SourceSize         int64                   `json:"sourceSize,omitempty"`
 	SidecarPath        string                  `json:"sidecarPath,omitempty"`
 	PartnerPath        string                  `json:"partnerPath,omitempty"`

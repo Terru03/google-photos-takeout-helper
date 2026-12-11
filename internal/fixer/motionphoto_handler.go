@@ -122,7 +122,7 @@ func validateMotionPhotoTool(path string) error {
 
 func ValidateMotionPhotoDependencies(options ProcessOptions) (*MotionPhotoToolInfo, error) {
 	options = options.Normalized()
-	if !options.CreateMotionPhotos || options.DryRun {
+	if !options.ShouldMergeMotionPhotos() {
 		return nil, nil
 	}
 

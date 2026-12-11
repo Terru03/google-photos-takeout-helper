@@ -68,16 +68,18 @@ func Preflight(options Options) (PreflightReport, error) {
 		ManifestPath:          manifestPath(options.OutputDir),
 		StatePath:             filepath.Join(options.OutputDir, ".gtf", "state.jsonl"),
 		ZipPaths:              make([]string, 0, len(zips)),
-		MotionMergeEnabled:    options.ProcessOptions.CreateMotionPhotos,
+		MotionMergeEnabled:    options.ProcessOptions.ShouldMergeMotionPhotos(),
 	}
-	if motionPath, motionErr := fixer.ResolveMotionPhotoTool(options.MotionToolPath); motionErr == nil {
-		report.MotionPhotoToolFound = true
-		report.MotionPhotoToolPath = motionPath
-	} else if report.MotionMergeEnabled {
-		report.Warnings = append(report.Warnings, fmt.Sprintf(
-			"motion merge is on, but MotionPhoto2 was not found; phase 1 can still run, then add the tool and run the merge pass later: %v",
-			motionErr,
-		))
+	if !options.ProcessOptions.DryRun {
+		if motionPath, motionErr := fixer.ResolveMotionPhotoTool(options.MotionToolPath); motionErr == nil {
+			report.MotionPhotoToolFound = true
+			report.MotionPhotoToolPath = motionPath
+		} else if report.MotionMergeEnabled {
+			report.Warnings = append(report.Warnings, fmt.Sprintf(
+				"motion merge is on, but MotionPhoto2 was not found; phase 1 can still run, then add the tool and run the merge pass later: %v",
+				motionErr,
+			))
+		}
 	}
 	for _, item := range zips {
 		report.TotalZipSize += item.SizeBytes

@@ -481,11 +481,13 @@ func (s *guiState) startProcessing() {
 }
 
 func (s *guiState) startFolderProcessing() {
-	if err := fixer.ValidateProcessPaths(s.inputPath, s.outputPath); err != nil {
+	inputPath, outputPath := s.inputPath, s.outputPath
+	options := s.currentOptions()
+	if err := fixer.ValidateProcessPaths(inputPath, outputPath); err != nil {
 		s.setError(err.Error())
 		return
 	}
-	if _, err := fixer.ValidateProcessingDependencies(s.currentOptions()); err != nil {
+	if _, err := fixer.ValidateProcessingDependencies(options); err != nil {
 		s.setError(err.Error())
 		return
 	}
@@ -504,7 +506,7 @@ func (s *guiState) startFolderProcessing() {
 	errCh := make(chan error, 1)
 
 	fixer.SafeGo("gui-folder-process", func() {
-		errCh <- fixer.Process(ctx, s.inputPath, s.outputPath, progressCh, s.currentOptions())
+		errCh <- fixer.Process(ctx, inputPath, outputPath, progressCh, options)
 	})
 
 	fixer.SafeGo("gui-folder-progress", func() {
@@ -535,10 +537,10 @@ func (s *guiState) startFolderProcessing() {
 				s.refreshTabs(1)
 				return
 			}
-			if s.currentOptions().CreateMotionPhotos {
+			if options.ShouldMergeMotionPhotos() {
 				s.stage = "Motion"
 				mergeReport, mergeErr := fixer.MergeMotionLibrary(ctx, fixer.MotionMergeOptions{
-					LibraryRoot: s.outputPath,
+					LibraryRoot: outputPath,
 				})
 				if mergeErr != nil {
 					s.setErrorNoRefresh(mergeErr.Error())

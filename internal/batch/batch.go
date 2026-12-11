@@ -251,7 +251,7 @@ func Run(ctx context.Context, options Options) (Result, error) {
 			cleanup.ReportPath,
 		)
 	}
-	if options.ProcessOptions.CreateMotionPhotos && !options.ProcessOptions.DryRun {
+	if options.ProcessOptions.ShouldMergeMotionPhotos() {
 		fixer.Log(fixer.LoggerInfo, "Phase 2: merge motion photos in final library")
 		mergeReport, mergeErr := fixer.MergeMotionLibrary(ctx, fixer.MotionMergeOptions{
 			LibraryRoot: options.OutputDir,

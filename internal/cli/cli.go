@@ -91,7 +91,7 @@ func Main() {
 	motionPhotoTool := flag.String("motionphoto2", "", "Path to motionphoto2 executable")
 	retryFailedMotion := flag.Bool("retry-failed-motion", false, "Retry failed and timed-out motion photo pairs")
 	motionMergeTimeout := flag.Duration("motion-merge-timeout", 2*time.Minute, "Timeout for one motion photo pair")
-	deleteSource := flag.Bool("delete-source", false, "Delete the original input folder after a fully clean run with zero unmatched, ambiguous, or error records")
+	deleteSource := flag.Bool("delete-source", false, "Delete a clean input folder only after verifying all media, matched JSON files and saved outputs")
 	restoreMOV := flag.Bool("restore-mov", defaults.RestoreMOVExtension, "Restore .MOV file extension in case the Major Brand EXIF field says \"Apple QuickTime (.MOV/QT)\"")
 	dryRun := flag.Bool("dry-run", false, "Plan the run and generate an audit report without writing media")
 	verifyWrites := flag.Bool("verify", defaults.VerifyWrites, "Verify written metadata by reading it back with ExifTool")
@@ -295,7 +295,7 @@ func Main() {
 		fmt.Printf("Error during processing: %v\n", err)
 		os.Exit(1)
 	}
-	if options.CreateMotionPhotos {
+	if options.ShouldMergeMotionPhotos() {
 		runMotionMergeMode(*outputPath, *motionPhotoTool, *retryFailedMotion, *motionMergeTimeout)
 		return
 	}
