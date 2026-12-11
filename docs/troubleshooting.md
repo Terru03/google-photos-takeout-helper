@@ -133,7 +133,11 @@ Fix:
 
 ## Run resumed instead of rewriting files
 
-Folder imports check the current media, matched JSON and saved output against SHA-256 hashes in `OUTPUT/.gtf/state.jsonl`. Embedded metadata can change the saved bytes, so the output has its own hash. If an earlier import cannot be verified, the app keeps the input folder for that run and preserves existing files. A fresh copy may have a numbered name. This can also happen once with older records that lack hashes.
+Folder imports check the current media, matched JSON and saved output against SHA-256 hashes in `OUTPUT/.gtf/state.jsonl`. Embedded metadata can change the saved bytes, so the output has its own hash. Resume also checks the metadata mode, conflict policy and verification setting. For example, switching from `none` to `xmp` runs the XMP step even if a matching photo already exists.
+
+If an earlier import cannot be verified, the app keeps the input folder for that run and preserves existing files. A fresh copy may have a numbered name. This can also happen once with older records that lack hashes or settings.
+
+In ZIP mode, `unique-only` album cleanup compares the current album media and any XMP file with the timeline copy. Different captions or other edits can cause two copies to be retained.
 
 With `--delete-source`, the app checks the files again before cleanup. Changed or missing files, unprocessed albums and other unrecognised files keep the folder in place. See the cleanup reason in `OUTPUT/.gtf/reports/latest.json`. Keep the folders idle throughout processing and keep an independent backup.
 

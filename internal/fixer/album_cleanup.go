@@ -1,9 +1,11 @@
 package fixer
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -62,16 +64,28 @@ func CleanupDuplicateAlbumFiles(outputRoot string, options ProcessOptions) (Albu
 		}
 	}()
 
-	timelineHashes := make(map[string]struct{})
+	root, err := os.OpenRoot(outputAbs)
+	if err != nil {
+		result.Status = AlbumCleanupStatusFailed
+		return result, err
+	}
+	defer func() { _ = root.Close() }()
+
+	timelineHashes := make(map[string][]string)
+	timelinePaths := make(map[string]bool)
 	records := stateStore.Records()
 	for _, record := range records {
-		if !record.Successful() || record.SourceHash == "" || !recordIsTimeline(record) {
+		if !recordIsTimeline(record) {
 			continue
 		}
-		if record.OutputPath == "" || !FileExists(record.OutputPath) {
+		path := outputChild(outputAbs, record.OutputPath)
+		if path == "" {
 			continue
 		}
-		timelineHashes[record.SourceHash] = struct{}{}
+		timelinePaths[strings.ToLower(path)] = true
+		if record.Successful() && record.Error == "" && record.SourceHash != "" && FileExists(record.OutputPath) {
+			timelineHashes[record.SourceHash] = append(timelineHashes[record.SourceHash], path)
+		}
 	}
 	result.TimelineHashes = len(timelineHashes)
 
@@ -81,52 +95,42 @@ func CleanupDuplicateAlbumFiles(outputRoot string, options ProcessOptions) (Albu
 			continue
 		}
 		result.AlbumFilesScanned++
-		if _, ok := timelineHashes[record.SourceHash]; !ok {
+		candidates := timelineHashes[record.SourceHash]
+		if len(candidates) == 0 || record.Error != "" {
 			continue
 		}
-		outputPath, safe, err := safeOutputChild(outputAbs, record.OutputPath)
-		if err != nil {
-			result.Errors = append(result.Errors, err.Error())
+		outputPath := outputChild(outputAbs, record.OutputPath)
+		if outputPath == "" || timelinePaths[strings.ToLower(outputPath)] || isTimelineOutput(outputPath) {
 			continue
 		}
-		if !safe || !FileExists(outputPath) {
+		// Source hashes predate metadata repair. Compare the actual saved pair.
+		album, ok := readAlbumOutput(root, outputPath)
+		if !ok || (record.OutputHash != "" && (record.OutputHash != album.media || record.XMPHash != album.xmp)) {
 			continue
 		}
-		info, err := os.Stat(outputPath)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("stat album duplicate %s: %v", outputPath, err))
+		if !matchesTimelineOutput(root, candidates, album) {
 			continue
 		}
-		if info.IsDir() {
-			continue
-		}
-		result.BytesMatched += info.Size()
+		result.BytesMatched += album.size
 		if options.DryRun {
 			result.DuplicateFilesRemoved++
 			continue
 		}
-		if err := os.Remove(outputPath); err != nil {
+		if err := root.Remove(outputPath); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("remove album duplicate %s: %v", outputPath, err))
 			continue
 		}
 		result.DuplicateFilesRemoved++
 		dirsToPrune[filepath.Dir(outputPath)] = struct{}{}
-		for _, sidecar := range cleanupSidecarPaths(outputPath) {
-			sidecarPath, sidecarSafe, err := safeOutputChild(outputAbs, sidecar)
-			if err != nil {
-				result.Errors = append(result.Errors, err.Error())
-				continue
-			}
-			if sidecarSafe && FileExists(sidecarPath) {
-				if err := os.Remove(sidecarPath); err != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("remove album sidecar %s: %v", sidecarPath, err))
-				}
+		if album.xmp != "" {
+			if err := root.Remove(outputPath + ".xmp"); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("remove album sidecar %s: %v", outputPath, err))
 			}
 		}
 	}
 
 	if !options.DryRun {
-		result.EmptyDirsRemoved += pruneAlbumDirs(outputAbs, dirsToPrune, &result)
+		result.EmptyDirsRemoved += pruneAlbumDirs(root, dirsToPrune, &result)
 	}
 	if result.Status != AlbumCleanupStatusDryRun {
 		result.Status = AlbumCleanupStatusDone
@@ -165,31 +169,83 @@ func topLevelFromRelPath(path string) string {
 	return path
 }
 
-func safeOutputChild(outputAbs string, child string) (string, bool, error) {
-	childAbs, err := filepath.Abs(child)
+func outputChild(outputAbs, path string) string {
+	if path == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		return "", false, err
+		return ""
 	}
-	outputClean := strings.ToLower(filepath.Clean(outputAbs))
-	childClean := strings.ToLower(filepath.Clean(childAbs))
-	if childClean == outputClean || !strings.HasPrefix(childClean, outputClean+string(filepath.Separator)) {
-		return childAbs, false, nil
+	rel, err := filepath.Rel(outputAbs, abs)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." || strings.EqualFold(topLevelFromRelPath(rel), ".gtf") {
+		return ""
 	}
-	rel, err := filepath.Rel(outputAbs, childAbs)
-	if err != nil {
-		return "", false, err
-	}
-	if strings.HasPrefix(rel, ".gtf"+string(filepath.Separator)) || rel == ".gtf" {
-		return childAbs, false, nil
-	}
-	return childAbs, true, nil
+	return rel
 }
 
-func cleanupSidecarPaths(path string) []string {
-	return []string{path + ".xmp"}
+func isTimelineOutput(path string) bool {
+	year, _ := IsYearFolder(topLevelFromRelPath(path))
+	return year
 }
 
-func pruneAlbumDirs(outputAbs string, dirs map[string]struct{}, result *AlbumCleanupResult) int {
+type albumOutput struct {
+	size       int64
+	media, xmp string
+}
+
+func hashAlbumFile(root *os.Root, path string) (string, error) {
+	file, err := root.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = file.Close() }()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil)), nil
+}
+
+func readAlbumOutput(root *os.Root, path string) (albumOutput, bool) {
+	// An in-tree directory alias could point back into a timeline folder.
+	for dir := filepath.Dir(path); dir != "."; dir = filepath.Dir(dir) {
+		info, err := root.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return albumOutput{}, false
+		}
+	}
+	info, err := root.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return albumOutput{}, false
+	}
+	media, err := hashAlbumFile(root, path)
+	if err != nil {
+		return albumOutput{}, false
+	}
+	out := albumOutput{size: info.Size(), media: media}
+	sidecar := path + ".xmp"
+	info, err = root.Lstat(sidecar)
+	if os.IsNotExist(err) {
+		return out, true
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return albumOutput{}, false
+	}
+	out.xmp, err = hashAlbumFile(root, sidecar)
+	return out, err == nil
+}
+
+func matchesTimelineOutput(root *os.Root, paths []string, album albumOutput) bool {
+	for _, path := range paths {
+		if timeline, ok := readAlbumOutput(root, path); ok && timeline == album {
+			return true
+		}
+	}
+	return false
+}
+
+func pruneAlbumDirs(root *os.Root, dirs map[string]struct{}, result *AlbumCleanupResult) int {
 	ordered := make([]string, 0, len(dirs))
 	for dir := range dirs {
 		ordered = append(ordered, dir)
@@ -200,39 +256,25 @@ func pruneAlbumDirs(outputAbs string, dirs map[string]struct{}, result *AlbumCle
 
 	removed := 0
 	for _, dir := range ordered {
-		for {
-			dirAbs, safe, err := safeOutputChild(outputAbs, dir)
-			if err != nil {
-				result.Errors = append(result.Errors, err.Error())
+		for dir != "." && !isTimelineOutput(dir) {
+			info, err := root.Lstat(dir)
+			if err != nil || !info.IsDir() {
 				break
 			}
-			if !safe || recordTopDirIsTimeline(outputAbs, dirAbs) {
-				break
-			}
-			err = os.Remove(dirAbs)
+			err = root.Remove(dir)
 			if err == nil {
 				removed++
-				dir = filepath.Dir(dirAbs)
+				dir = filepath.Dir(dir)
 				continue
 			}
 			if os.IsNotExist(err) || directoryNotEmpty(err) {
 				break
 			}
-			result.Errors = append(result.Errors, fmt.Sprintf("remove empty album folder %s: %v", dirAbs, err))
+			result.Errors = append(result.Errors, fmt.Sprintf("remove empty album folder %s: %v", dir, err))
 			break
 		}
 	}
 	return removed
-}
-
-func recordTopDirIsTimeline(outputAbs string, dirAbs string) bool {
-	rel, err := filepath.Rel(outputAbs, dirAbs)
-	if err != nil || rel == "." || rel == "" {
-		return true
-	}
-	top := topLevelFromRelPath(rel)
-	ok, _ := IsYearFolder(top)
-	return ok
 }
 
 func directoryNotEmpty(err error) bool {

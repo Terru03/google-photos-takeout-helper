@@ -260,6 +260,7 @@ func backfillRecord(
 
 	record.SidecarPath = plan.SidecarPath
 	record.SidecarHash = plan.Metadata.sidecarHash
+	record.setMetadataOptions(options)
 	record.MatchStatus = MatchStatusMatched
 	record.MatchStrategy = plan.MatchStrategy
 	record.MatchCandidates = plan.MatchCandidates

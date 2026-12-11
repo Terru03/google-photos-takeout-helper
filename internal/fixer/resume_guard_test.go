@@ -90,6 +90,80 @@ func TestFolderResumeChecksFileContents(t *testing.T) {
 	}
 }
 
+func TestFolderReuseHonoursMetadataSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		previous *ProcessOptions
+	}{
+		{"enable XMP", &ProcessOptions{}},
+		{"untracked matching output", nil},
+		{"change conflict policy", &ProcessOptions{WriteXMPSidecars: true, ConflictPolicy: ConflictPreferEmbedded}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFakeExifTool(t, map[string]string{"FAKE_EXIFTOOL_JSON": `[{"Description":"embedded caption"}]`})
+			input, output := t.TempDir(), t.TempDir()
+			source := filepath.Join(input, "photo.jpg")
+			writeTestFile(t, source, "photo")
+			writeTestFile(t, source+".json", `{"title":"photo.jpg","description":"Takeout caption"}`)
+			old := filepath.Join(output, "Albums", "photo.jpg")
+			var originalXMP string
+			if tc.previous == nil {
+				if err := os.MkdirAll(filepath.Dir(old), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeTestFile(t, old, "photo")
+			} else {
+				old = processResumeFixture(t, input, output, *tc.previous).Records[0].OutputPath
+				if tc.previous.WriteXMPSidecars {
+					originalXMP = readFileString(t, old+".xmp")
+					requireNotContains(t, originalXMP, "Takeout caption")
+				}
+			}
+
+			report := processResumeFixture(t, input, output, ProcessOptions{
+				WriteXMPSidecars: true, ConflictPolicy: ConflictPreferJSON, DeleteSourceAfterSuccess: true, Deduplicate: true,
+			})
+			if tc.previous != nil && (report.SourceCleanup == nil || report.SourceCleanup.Status != SourceCleanupStatusSkippedProblems ||
+				!FileExists(source) || !FileExists(source+".json")) {
+				t.Errorf("expected changed settings to retain input, got %+v", report.SourceCleanup)
+			}
+			if readFileString(t, old) != "photo" || (originalXMP != "" && readFileString(t, old+".xmp") != originalXMP) {
+				t.Fatal("previous output changed")
+			}
+			requireContains(t, readFileString(t, report.Records[0].OutputPath+".xmp"), "Takeout caption")
+		})
+	}
+}
+
+func TestEmbeddedWritesRespectDistinctSidecars(t *testing.T) {
+	args := filepath.Join(t.TempDir(), "writes.txt")
+	withFakeExifTool(t, map[string]string{"FAKE_EXIFTOOL_ARGS_FILE": args})
+	input, output := t.TempDir(), t.TempDir()
+	for _, name := range []string{"first", "second"} {
+		source := filepath.Join(input, name+".jpg")
+		writeTestFile(t, source, "identical photo")
+		writeTestFile(t, source+".json", `{"description":"`+name+` caption"}`)
+	}
+	options := ProcessOptions{WriteMetadata: true, Deduplicate: true}
+	if err := Process(t.Context(), input, output, make(chan Progress, 3), options); err != nil {
+		t.Fatal(err)
+	}
+	writes := readFileString(t, args)
+	requireContains(t, writes, "first caption")
+	requireContains(t, writes, "second caption")
+	first, err := os.Stat(filepath.Join(output, "Albums", "first.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := os.Stat(filepath.Join(output, "Albums", "second.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(first, second) {
+		t.Fatal("different embedded captions must use separate output files")
+	}
+}
+
 func TestResumePreservesChangedXMP(t *testing.T) {
 	root := t.TempDir()
 	sourceRoot, outputRoot := filepath.Join(root, "input"), filepath.Join(root, "output")

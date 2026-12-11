@@ -25,9 +25,29 @@ func matchesFileHash(path, expected string) bool {
 	return err == nil && actual == expected
 }
 
+func (r *ProcessRecord) setMetadataOptions(options ProcessOptions) {
+	r.MetadataMode = MetadataOutputModeForOptions(options)
+	r.ConflictPolicy = options.ConflictPolicy
+	r.VerifyWrites = options.VerifyWrites
+}
+
+func (r ProcessRecord) sameMetadataOptions(other ProcessRecord) bool {
+	return r.MetadataMode == other.MetadataMode && r.ConflictPolicy == other.ConflictPolicy &&
+		r.VerifyWrites == other.VerifyWrites
+}
+
+// XMP is written for each path. Embedded metadata is shared by every link.
+func (r ProcessRecord) canReuseMediaFrom(other ProcessRecord) bool {
+	if !r.MetadataMode.WritesFiles() || r.MatchStatus != MatchStatusMatched {
+		return other.expectedOutputHash() == r.SourceHash
+	}
+	return r.SidecarHash != "" && r.SidecarHash == other.SidecarHash &&
+		other.MatchStatus == MatchStatusMatched && r.sameMetadataOptions(other)
+}
+
 func (r *ProcessRecord) resumeFrom(previous ProcessRecord, requested string) bool {
 	if previous.Status == OperationDryRun || previous.Error != "" || previous.SourceHash != r.SourceHash ||
-		previous.MatchStatus != r.MatchStatus || previous.SidecarHash != r.SidecarHash {
+		previous.MatchStatus != r.MatchStatus || previous.SidecarHash != r.SidecarHash || !r.sameMetadataOptions(previous) {
 		return false
 	}
 	// Remember the requested path when a collision produced a numbered copy.

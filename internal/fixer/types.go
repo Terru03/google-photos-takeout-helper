@@ -246,6 +246,9 @@ type ProcessRecord struct {
 	FolderDateSource   string                  `json:"folderDateSource,omitempty"`
 	FolderYear         int                     `json:"folderYear,omitempty"`
 	FolderMonth        int                     `json:"folderMonth,omitempty"`
+	MetadataMode       MetadataOutputMode      `json:"metadataMode,omitempty"`
+	ConflictPolicy     ConflictPolicy          `json:"conflictPolicy,omitempty"`
+	VerifyWrites       bool                    `json:"verifyWrites,omitempty"`
 	MetadataWritten    bool                    `json:"metadataWritten,omitempty"`
 	MetadataVerified   bool                    `json:"metadataVerified,omitempty"`
 	UsedXMPSidecar     bool                    `json:"usedXMPSidecar,omitempty"`

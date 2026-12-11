@@ -237,6 +237,7 @@ func processPlanToRoots(
 	}
 	record.SourceHash = sourceHash
 	record.OutputHash = sourceHash
+	record.setMetadataOptions(options)
 	if plan.Metadata != nil {
 		record.SidecarHash = plan.Metadata.sidecarHash
 	}
@@ -250,11 +251,14 @@ func processPlanToRoots(
 	}
 
 	if outputOccupied(finalDestPath) || (workingDestPath != finalDestPath && outputOccupied(workingDestPath)) {
-		rewriteMetadata := record.ResumeInvalidated && (options.WriteMetadata || options.WriteXMPSidecars)
-		if !rewriteMetadata && matchesFileHash(finalDestPath, sourceHash) {
-			record.OutputPath = finalDestPath
-			record.Status = OperationSkippedExisting
-			return record, detectSuspiciousDates(plan, record.OutputPath)
+		if matchesFileHash(finalDestPath, sourceHash) {
+			// A raw byte match does not prove the metadata step ever ran.
+			if record.MetadataMode == MetadataOutputNone || plan.MatchStatus != MatchStatusMatched {
+				record.OutputPath = finalDestPath
+				record.Status = OperationSkippedExisting
+				return record, detectSuspiciousDates(plan, record.OutputPath)
+			}
+			record.ResumeInvalidated = true
 		}
 		record.RequestedOutput = finalDestPath
 		finalDestPath = makeUniqueAcrossRoots(finalDestPath, finalOutputRoot, workingOutputRoot)
@@ -271,6 +275,7 @@ func processPlanToRoots(
 	if options.Deduplicate && !record.ResumeInvalidated {
 		if canonical, ok := stateStore.CanonicalByHash(sourceHash); ok &&
 			!strings.EqualFold(filepath.Clean(canonical.OutputPath), filepath.Clean(finalDestPath)) &&
+			record.canReuseMediaFrom(canonical) &&
 			canonical.verifiedDuplicate(workingOutputRoot, finalOutputRoot) {
 			record.OutputPath = finalDestPath
 			record.DuplicateOf = canonical.OutputPath
@@ -297,10 +302,17 @@ func processPlanToRoots(
 			} else {
 				record.Status = OperationHardlinked
 			}
+			if record.Status != OperationError && options.WriteMetadata && plan.MatchStatus == MatchStatusMatched {
+				record.MetadataVerified = canonical.MetadataVerified
+				record.MetadataWritten = canonical.MetadataWritten
+				record.Conflicts = canonical.Conflicts
+			}
 			if record.Status != OperationError && options.WriteXMPSidecars && plan.MatchStatus == MatchStatusMatched && plan.Metadata != nil {
 				metadataResult, err := WriteMetadataXMPSidecar(workingDestPath, *plan.Metadata, options.ConflictPolicy)
-				record.Conflicts = metadataResult.Conflicts
-				record.MetadataWritten = metadataResult.MetadataWritten
+				if len(record.Conflicts) == 0 {
+					record.Conflicts = metadataResult.Conflicts
+				}
+				record.MetadataWritten = record.MetadataWritten || metadataResult.MetadataWritten
 				record.UsedXMPSidecar = metadataResult.UsedXMPSidecar
 				record.XMPHash = metadataResult.XMPHash
 				if err != nil {
