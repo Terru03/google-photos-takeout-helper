@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Terru03/google-photos-takeout-helper/tools/internal/rescueid"
 )
 
 func TestProcessZipRevalidatesCompletedTarget(t *testing.T) {
@@ -130,10 +132,11 @@ func TestCleanupRequiresCurrentManifestAndUnchangedTarget(t *testing.T) {
 	if err := os.WriteFile(target, []byte("first"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	info, err := snapshotFile(target)
-	if err != nil {
+	file := recoveryFile{path: target}
+	if err := file.check(); err != nil {
 		t.Fatal(err)
 	}
+	info := file.info
 	row := manifestEntry{ZipPath: target, ZipSize: info.Size(), ZipModified: info.ModTime().UTC(), Status: "completed"}
 	check := func(entry manifestEntry, want bool) {
 		t.Helper()
@@ -165,7 +168,7 @@ func TestCleanupRequiresCurrentManifestAndUnchangedTarget(t *testing.T) {
 	if err := os.Chtimes(target, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if unchangedFile(target, info) {
+	if err := file.check(); err == nil {
 		t.Fatal("same-size replacement is eligible for cleanup")
 	}
 }
@@ -209,5 +212,145 @@ func TestArchivedRescueMustMatchCurrentSource(t *testing.T) {
 	}
 	if state.matchesSource(source, target) {
 		t.Fatal("archived success would skip a different source")
+	}
+}
+
+func writeIdentifiedFile(t *testing.T, path string, data []byte) string {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	id, err := rescueid.ID(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestArchivedSkipChecksSourceIdentity(t *testing.T) {
+	cfg := config{recoveryDir: t.TempDir(), outputDir: t.TempDir()}
+	archive := t.TempDir()
+	source := filepath.Join(t.TempDir(), "takeout-A.zip")
+	target := filepath.Join(cfg.recoveryDir, "takeout-A.recovered.zip")
+	id := writeIdentifiedFile(t, source, []byte("original"))
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := rescueState{Version: 2, Phase: "done", Source: source, SourceID: id, Target: target,
+		TargetID: "archived", SourceSize: info.Size(), SourceModTime: info.ModTime().UnixNano()}
+	if err := writeJSONFile(filepath.Join(archive, filepath.Base(target)+".rescue-state.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	batch := filepath.Join(cfg.outputDir, ".gtf", "batch")
+	if err := os.MkdirAll(batch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	row, err := json.Marshal(manifestEntry{ZipPath: target, Status: "completed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(batch, "manifest.jsonl"), row, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	job := zipJob{Source: source}
+	if err := processZip(t.Context(), cfg, archive, ioDiscard{}, job); err != nil {
+		t.Fatalf("original archive was not recognised: %v", err)
+	}
+	if err := os.Rename(source, source+".original"); err != nil {
+		t.Fatal(err)
+	}
+	writeIdentifiedFile(t, source, []byte("replaced"))
+	if err := os.Chtimes(source, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := processZip(t.Context(), cfg, archive, ioDiscard{}, job); !errors.Is(err, errDeferZip) {
+		t.Fatalf("same-size source replacement was not deferred: %v", err)
+	}
+}
+
+func TestRecoveryCleanupRechecksAllFiles(t *testing.T) {
+	for _, change := range []string{"none", "missing source", "source", "target", "log", "legacy log"} {
+		t.Run(change, func(t *testing.T) {
+			dir, archive := t.TempDir(), t.TempDir()
+			source := filepath.Join(t.TempDir(), "original.zip")
+			target := filepath.Join(dir, "recovered.zip")
+			state := rescueState{Version: 2, Phase: "done", Source: source, Target: target}
+			state.SourceID = writeIdentifiedFile(t, source, []byte("original"))
+			state.TargetID = writeIdentifiedFile(t, target, []byte("original"))
+			state.LogID = writeIdentifiedFile(t, target+".rescue.log", []byte("original"))
+			info, err := os.Stat(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.SourceSize, state.SourceModTime = info.Size(), info.ModTime().UnixNano()
+			if change == "legacy log" {
+				state.LogID = ""
+			}
+			if err := writeJSONFile(target+".rescue-state.json", state); err != nil {
+				t.Fatal(err)
+			}
+			files := []recoveryFile{
+				{path: target, id: state.TargetID},
+				{path: target + ".rescue-state.json"},
+				{path: target + ".rescue.log", id: state.LogID},
+			}
+			for i := range files {
+				if err := files[i].check(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if change == "none" {
+				if err := archiveAndClean(dir, archive, source, state, files); err != nil {
+					t.Fatal(err)
+				}
+				if err := requireEmptyDir(dir); err != nil || !fileExists(source) {
+					t.Fatalf("unexpected cleanup result: %v", err)
+				}
+				return
+			}
+			path := source
+			switch change {
+			case "target":
+				path = target
+			case "log", "legacy log":
+				path = target + ".rescue.log"
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path, path+".original"); err != nil {
+				t.Fatal(err)
+			}
+			if change != "missing source" {
+				writeIdentifiedFile(t, path, []byte("replaced"))
+				if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := archiveAndClean(dir, archive, source, state, files); err == nil {
+				t.Fatal("unsafe cleanup succeeded")
+			}
+			if err := requireEmptyDir(archive); err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range files {
+				if !fileExists(file.path) {
+					t.Fatalf("removed %s after a change", file.path)
+				}
+				if file.path == path && file.id != "" {
+					fresh := recoveryFile{path: file.path, id: file.id}
+					if err := fresh.check(); err == nil {
+						t.Fatal("fresh snapshot accepted a replacement despite the saved ID")
+					}
+				}
+			}
+		})
 	}
 }

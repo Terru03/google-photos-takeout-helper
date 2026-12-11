@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Terru03/google-photos-takeout-helper/tools/internal/rescueid"
 )
 
 const testBlock = 64 * 1024
@@ -56,7 +58,7 @@ func TestRescueChild(t *testing.T) {
 	check(err)
 	info, err := src.Stat()
 	check(err)
-	id, err := rescueID(src)
+	id, err := rescueid.ID(src)
 	check(err)
 	dst, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	check(err)
@@ -67,6 +69,8 @@ func TestRescueChild(t *testing.T) {
 	state, _, err := loadOrMakeState(path, source, target, info, testBlock)
 	check(err)
 	check(bindRescueFiles(state, id, dst, false))
+	state.LogID, err = rescueid.SingleLinkID(log)
+	check(err)
 	check(saveState(path, state, dst))
 	check(runCoarse(interruptedReader{src}, dst, path, log, state, &progressState{}, &atomic.Bool{}, testBlock))
 	t.Fatal("expected child process to be killed")

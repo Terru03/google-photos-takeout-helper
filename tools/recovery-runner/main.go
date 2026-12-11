@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Terru03/google-photos-takeout-helper/tools/internal/blocksize"
+	"github.com/Terru03/google-photos-takeout-helper/tools/internal/rescueid"
 )
 
 var errDeferZip = errors.New("defer ZIP")
@@ -30,6 +31,9 @@ type rescueState struct {
 	SourceSize    int64             `json:"source_size"`
 	SourceModTime int64             `json:"source_mod_time"`
 	Target        string            `json:"target"`
+	SourceID      string            `json:"source_id"`
+	TargetID      string            `json:"target_id"`
+	LogID         string            `json:"log_id,omitempty"`
 	Phase         string            `json:"phase"`
 	FinalBad      []json.RawMessage `json:"final_bad_ranges"`
 }
@@ -366,48 +370,69 @@ func processZip(ctx context.Context, cfg config, archiveDir string, out io.Write
 		)
 	}
 
-	if state.Version != 2 || !state.matchesSource(source, target) {
+	if state.Version != 2 || state.TargetID == "" || !state.matchesSource(source, target) {
 		return fmt.Errorf("%w: expected a matching version 2 checkpoint, check the rescue tool version", errDeferZip)
 	}
-	files := []string{target, statePath, target + ".rescue.log"}
-	before := make([]os.FileInfo, len(files))
-	for i, path := range files {
-		before[i], err = snapshotFile(path)
-		if err != nil {
-			return err
+	files := []recoveryFile{
+		{path: target, id: state.TargetID},
+		{path: statePath},
+		{path: target + ".rescue.log", id: state.LogID},
+	}
+	for i := range files {
+		if err := files[i].check(); err != nil {
+			return fmt.Errorf("%w: %v", errDeferZip, err)
 		}
+	}
+	if files[0].info.Size() != state.SourceSize {
+		return fmt.Errorf("%w: recovered size changed for %s", errDeferZip, filepath.Base(target))
 	}
 	fmt.Fprintf(out, "PROCESS %d/%d %s\n", job.Index, job.Total, filepath.Base(target))
 	if err := runZipProcessor(ctx, cfg, out, target); err != nil {
 		return err
 	}
-	if !manifestSuccessful(cfg.outputDir, target, before[0]) {
+	if !manifestSuccessful(cfg.outputDir, target, files[0].info) {
 		return fmt.Errorf("%w: manifest does not confirm this version of %s", errDeferZip, filepath.Base(target))
 	}
-	for i, path := range files {
-		if !unchangedFile(path, before[i]) {
-			return fmt.Errorf("refusing cleanup after recovery file changed: %s", path)
-		}
+	if err := archiveAndClean(cfg.recoveryDir, archiveDir, source, state, files); err != nil {
+		return err
 	}
 
-	for _, path := range files[1:] {
-		if err := copyFile(path, filepath.Join(archiveDir, filepath.Base(path))); err != nil {
+	fmt.Fprintf(out, "DONE %d/%d %s\n", job.Index, job.Total, filepath.Base(source))
+	return nil
+}
+
+func archiveAndClean(recoveryDir, archiveDir, source string, state rescueState, files []recoveryFile) error {
+	target := files[0].path
+	if !state.matchesSource(source, target) {
+		return fmt.Errorf("%w: source changed or disappeared during processing: %s", errDeferZip, source)
+	}
+	for i := range files {
+		if err := files[i].check(); err != nil {
 			return err
 		}
 	}
-	for i, path := range files {
-		if !unchangedFile(path, before[i]) {
-			return fmt.Errorf("refusing to remove changed recovery file: %s", path)
+	for _, file := range files[1:] {
+		if err := copyFile(file.path, filepath.Join(archiveDir, filepath.Base(file.path))); err != nil {
+			return err
 		}
-		if err := requireChildPath(cfg.recoveryDir, path); err != nil {
+	}
+	// Archiving a large rescue log can take time. Keep the recovered ZIP
+	// if the source disappeared or changed while its metadata was copied.
+	if !state.matchesSource(source, target) {
+		return fmt.Errorf("%w: source changed or disappeared during archival: %s", errDeferZip, source)
+	}
+	for i := range files {
+		if err := files[i].check(); err != nil {
+			return err
+		}
+		path := files[i].path
+		if err := requireChildPath(recoveryDir, path); err != nil {
 			return err
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-
-	fmt.Fprintf(out, "DONE %d/%d %s\n", job.Index, job.Total, filepath.Base(source))
 	return nil
 }
 
@@ -486,11 +511,12 @@ func runDeferredQueue(
 		}
 	}
 
-	for _, job := range retry {
+	for i, job := range retry {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 		if stopAfter > 0 && result.Processed >= stopAfter {
+			result.Deferred = append(result.Deferred, retry[i:]...)
 			break
 		}
 		err := execute(ctx, job)
@@ -918,31 +944,78 @@ func samePath(a, b string) bool {
 
 func (state rescueState) matchesSource(source, target string) bool {
 	info, err := os.Stat(source)
-	return err == nil && info.Mode().IsRegular() && (state.Version == 1 || state.Version == 2) &&
-		state.Phase == "done" && samePath(state.Source, source) && samePath(state.Target, target) &&
-		state.SourceSize == info.Size() && state.SourceModTime == info.ModTime().UnixNano()
+	if err != nil || !info.Mode().IsRegular() || state.Phase != "done" ||
+		!samePath(state.Source, source) || !samePath(state.Target, target) ||
+		state.SourceSize != info.Size() || state.SourceModTime != info.ModTime().UnixNano() {
+		return false
+	}
+	if state.Version == 1 {
+		// Archived v1 rescues predate file IDs.
+		return state.SourceID == "" && state.TargetID == "" && state.LogID == ""
+	}
+	if state.Version != 2 || state.SourceID == "" {
+		return false
+	}
+	f, err := os.Open(source)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !sameVersion(info, opened) {
+		return false
+	}
+	id, err := rescueid.ID(f)
+	return err == nil && id == state.SourceID
 }
 
-// Stat the open file so Windows captures its identity before processing.
-func snapshotFile(path string) (os.FileInfo, error) {
-	f, err := os.Open(path)
+type recoveryFile struct {
+	path string
+	id   string
+	info os.FileInfo
+}
+
+// Bind the first snapshot to the checkpoint ID and check it again before
+// archiving or removing any recovery file. Older v2 logs have no saved ID.
+func (file *recoveryFile) check() error {
+	current, err := os.Lstat(file.path)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if !current.Mode().IsRegular() {
+		return fmt.Errorf("unsafe recovery file: %s", file.path)
+	}
+	f, err := os.Open(file.path)
+	if err != nil {
+		return err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if !info.Mode().IsRegular() || !unchangedFile(path, info) {
-		return nil, fmt.Errorf("unsafe recovery file: %s", path)
+	if !sameVersion(current, info) {
+		return fmt.Errorf("unsafe recovery file: %s", file.path)
 	}
-	return info, nil
+	if file.id != "" {
+		id, err := rescueid.ID(f)
+		if err != nil {
+			return err
+		}
+		if id != file.id {
+			return fmt.Errorf("recovery file identity changed: %s", file.path)
+		}
+	}
+	if file.info == nil {
+		file.info = info
+	} else if !sameVersion(file.info, info) {
+		return fmt.Errorf("recovery file changed: %s", file.path)
+	}
+	return nil
 }
 
-func unchangedFile(path string, before os.FileInfo) bool {
-	after, err := os.Lstat(path)
-	return err == nil && after.Mode().IsRegular() && os.SameFile(before, after) &&
+func sameVersion(before, after os.FileInfo) bool {
+	return after.Mode().IsRegular() && os.SameFile(before, after) &&
 		after.Size() == before.Size() && after.ModTime().Equal(before.ModTime())
 }
 

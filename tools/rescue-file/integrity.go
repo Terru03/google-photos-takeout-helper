@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/Terru03/google-photos-takeout-helper/tools/internal/rescueid"
 )
 
 func sameRescuePath(a, b string) bool {
@@ -53,7 +55,7 @@ func checkRescuePaths(source, target, state, log string) error {
 // A crash may leave writes beyond the last checkpoint. The target's mtime
 // therefore cannot be used to reject a resume.
 func bindRescueFiles(state *rescueState, sourceID string, dst *os.File, resumed bool) error {
-	targetID, err := rescueID(dst)
+	targetID, err := rescueid.SingleLinkID(dst)
 	if err != nil {
 		return err
 	}

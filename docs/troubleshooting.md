@@ -13,7 +13,9 @@ Start with the safest path:
 
 Keep the original ZIP, recovered target, state JSON and rescue log together. Avoid renaming, replacing or editing any of them while recovery is running. Run only one recovery process per target.
 
-Version 2 checkpoints record both file identities and a SHA-256 checksum of the recovery state and small samples of committed target data. This catches file swaps and sampled changes without rereading the entire ZIP. Edits outside the samples can go undetected. Keep the original archives until the recovered content has been verified.
+Version 2 checkpoints record the source and target identities and a SHA-256 checksum of the recovery state and small samples of committed target data. This catches file swaps and sampled changes without rereading the entire ZIP. Edits outside the samples can go undetected. Keep the original archives until the recovered content has been verified.
+
+New checkpoints also record the rescue log identity. A fresh rescue needs an unused log path. On resume, an older checkpoint without a log identity can use an existing log only if its first record matches the original source, target and size. Keep the recovered target and log as separate files with no extra hard links.
 
 If a file identity or checksum differs, the runner defers that ZIP. Check the paths, volume and original file pair. If you cannot establish that the files belong together, use a new target path and retain the old recovery for inspection.
 
@@ -24,6 +26,8 @@ rescue-file -source "original.zip" -target "original.recovered.zip" -accept-lega
 ```
 
 This upgrades the checkpoint in place and resumes recovery. The flag cannot prove that earlier writes reached disk and cannot bypass version 2 checks. Use the recovery runner and rescue tool from the same build.
+
+For jobs already processed and archived, the runner checks the manifest and archived record before skipping a ZIP. Version 2 also checks the original file identity. Archived version 1 records can only match by path, size and modification time. If you replaced an original while retaining those properties, use a separate recovery and output location for the replacement.
 
 ## ExifTool not found
 

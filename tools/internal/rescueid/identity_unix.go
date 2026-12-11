@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package rescueid
 
 import (
 	"fmt"
@@ -9,12 +9,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func rescueID(file interface{ Fd() uintptr }) (string, error) {
+func inspect(file Handle) (string, uint64, error) {
 	var st unix.Stat_t
 	err := unix.Fstat(int(file.Fd()), &st)
 	runtime.KeepAlive(file)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return fmt.Sprintf("unix:%x:%x", st.Dev, st.Ino), nil
+	return fmt.Sprintf("unix:%x:%x", st.Dev, st.Ino), uint64(st.Nlink), nil
 }

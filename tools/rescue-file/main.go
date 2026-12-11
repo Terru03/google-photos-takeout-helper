@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Terru03/google-photos-takeout-helper/tools/internal/blocksize"
+	"github.com/Terru03/google-photos-takeout-helper/tools/internal/rescueid"
 )
 
 const (
@@ -67,6 +68,7 @@ type rescueState struct {
 	Target        string      `json:"target"`
 	SourceID      string      `json:"source_id,omitempty"`
 	TargetID      string      `json:"target_id,omitempty"`
+	LogID         string      `json:"log_id,omitempty"`
 	Checksum      string      `json:"checksum,omitempty"`
 	Phase         string      `json:"phase"`
 	Offset        int64       `json:"offset"`
@@ -138,9 +140,14 @@ func main() {
 	if resumed && state.Version == 1 && !*acceptLegacy {
 		fail("version 1 checkpoint lacks file identity, verify the original pair before using -accept-legacy-state")
 	}
-	sourceID, err := rescueID(src)
+	sourceID, err := rescueid.ID(src)
 	check(err)
 
+	if !resumed {
+		if _, err := os.Lstat(logPath); !errors.Is(err, os.ErrNotExist) {
+			fail("cannot start a new rescue with an existing or inaccessible log: " + logPath)
+		}
+	}
 	var dst *os.File
 	if resumed {
 		dst, err = os.OpenFile(target, os.O_RDWR, 0)
@@ -167,11 +174,10 @@ func main() {
 		state.Phase = "reverse"
 		state.ReverseOffset = state.SourceSize
 	}
-	check(saveState(statePath, state, dst))
-
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	logFile, err := openRescueLog(logPath, state, resumed)
 	check(err)
 	defer logFile.Close()
+	check(saveState(statePath, state, dst))
 	logLine(logFile, "start source=%q target=%q size=%d resumed=%t phase=%s coarse_block=%d reverse_block=%d", source, target, sourceInfo.Size(), resumed, state.Phase, blocks.coarse, blocks.reverse)
 
 	var progress progressState
@@ -478,7 +484,7 @@ func loadOrMakeState(path, source, target string, sourceInfo os.FileInfo, coarse
 				return nil, false, fmt.Errorf("incomplete legacy state: missing %s", key)
 			}
 		}
-		if state.SourceID != "" || state.TargetID != "" || state.Checksum != "" {
+		if state.SourceID != "" || state.TargetID != "" || state.LogID != "" || state.Checksum != "" {
 			return nil, false, errors.New("unexpected file identity in legacy checkpoint")
 		}
 	}
