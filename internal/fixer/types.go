@@ -230,6 +230,7 @@ type ProcessRecord struct {
 	OutputHash         string                  `json:"outputHash,omitempty"`
 	XMPHash            string                  `json:"xmpHash,omitempty"`
 	RequestedOutput    string                  `json:"requestedOutput,omitempty"`
+	ExistingOutput     bool                    `json:"existingOutput,omitempty"`
 	ResumeInvalidated  bool                    `json:"resumeInvalidated,omitempty"`
 	SourceSize         int64                   `json:"sourceSize,omitempty"`
 	SidecarPath        string                  `json:"sidecarPath,omitempty"`

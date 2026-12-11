@@ -150,6 +150,12 @@ If you intentionally want a fresh run:
 
 Do not delete `.gtf` during a run.
 
+## JSON metadata arrives in a later ZIP
+
+Before updating an earlier unmatched import, the app checks the saved media against its recorded SHA-256 hash and checks it again after preparing the repair. It leaves edited files, existing XMP sidecars, shared paths, links and files without a verifiable hash for review. If the destination already holds an XMP file, the repaired pair gets a numbered name.
+
+Read `OUTPUT/.gtf/reports/sidecar-backfill-latest.json` for the affected paths. Keep manually edited copies and import the original ZIP into a separate folder if you need to compare results. These file checks add disk reads, and the final check and rename are separate operations. Keep the library idle during repair.
+
 ## A ZIP runs again after a review
 
 A missing, empty or inconsistent summary, a write error or a failed metadata check keeps a ZIP eligible for retry. This also covers older previews that counted already imported files while leaving other files unwritten. A complete import with date warnings, unmatched JSON or ambiguous matches still resumes normally.

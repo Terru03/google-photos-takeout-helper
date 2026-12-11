@@ -104,7 +104,7 @@ func CleanupDuplicateAlbumFiles(outputRoot string, options ProcessOptions) (Albu
 			continue
 		}
 		// Source hashes predate metadata repair. Compare the actual saved pair.
-		album, ok := readAlbumOutput(root, outputPath)
+		album, ok := readSavedOutput(root, outputPath)
 		if !ok || (record.OutputHash != "" && (record.OutputHash != album.media || record.XMPHash != album.xmp)) {
 			continue
 		}
@@ -207,13 +207,20 @@ func hashAlbumFile(root *os.Root, path string) (string, error) {
 	return fmt.Sprintf("%x", hash.Sum(nil)), nil
 }
 
-func readAlbumOutput(root *os.Root, path string) (albumOutput, bool) {
-	// An in-tree directory alias could point back into a timeline folder.
+// Even an in-tree directory alias can point to an unrelated folder.
+func plainOutputParents(root *os.Root, path string) bool {
 	for dir := filepath.Dir(path); dir != "."; dir = filepath.Dir(dir) {
 		info, err := root.Lstat(dir)
 		if err != nil || !info.IsDir() {
-			return albumOutput{}, false
+			return false
 		}
+	}
+	return true
+}
+
+func readSavedOutput(root *os.Root, path string) (albumOutput, bool) {
+	if !plainOutputParents(root, path) {
+		return albumOutput{}, false
 	}
 	info, err := root.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
@@ -238,7 +245,7 @@ func readAlbumOutput(root *os.Root, path string) (albumOutput, bool) {
 
 func matchesTimelineOutput(root *os.Root, paths []string, album albumOutput) bool {
 	for _, path := range paths {
-		if timeline, ok := readAlbumOutput(root, path); ok && timeline == album {
+		if timeline, ok := readSavedOutput(root, path); ok && timeline == album {
 			return true
 		}
 	}

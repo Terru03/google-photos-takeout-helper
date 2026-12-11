@@ -2,8 +2,10 @@ package fixer
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,6 +65,16 @@ func BackfillIndexedSidecars(
 		_ = store.Close()
 	}()
 
+	outputAbs, err := filepath.Abs(outputRoot)
+	if err != nil {
+		return result, err
+	}
+	root, err := os.OpenRoot(outputAbs)
+	if err != nil {
+		return result, err
+	}
+	defer func() { _ = root.Close() }()
+
 	if options.WriteMetadata {
 		if _, err := ValidateProcessingDependencies(options); err != nil {
 			return result, err
@@ -73,7 +85,19 @@ func BackfillIndexedSidecars(
 		defer CloseExifTool()
 	}
 
-	for _, oldRecord := range store.Records() {
+	records := store.Records()
+	// Do not move a file out from under a second import or a linked copy.
+	inUse := make(map[string]int)
+	for _, r := range records {
+		if !r.Successful() || r.OutputPath == "" {
+			continue
+		}
+		inUse[strings.ToLower(filepath.Clean(r.OutputPath))]++
+		if r.DuplicateOf != "" {
+			inUse[strings.ToLower(filepath.Clean(r.DuplicateOf))]++
+		}
+	}
+	for _, oldRecord := range records {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
@@ -116,7 +140,13 @@ func BackfillIndexedSidecars(
 		}
 
 		result.Matched++
-		updated, updateErr := backfillRecord(outputRoot, oldRecord, plan, options)
+		if inUse[strings.ToLower(filepath.Clean(oldRecord.OutputPath))] > 1 {
+			result.Failed++
+			audit.Error = "shared output needs review before backfill"
+			result.Records = append(result.Records, audit)
+			continue
+		}
+		updated, updateErr := backfillRecord(root, oldRecord, plan, options)
 		if updateErr != nil {
 			result.Failed++
 			audit.Error = updateErr.Error()
@@ -170,7 +200,7 @@ func resolveIndexedRecordPlan(outputRoot string, relativePath string, index *Sid
 }
 
 func backfillRecord(
-	outputRoot string,
+	root *os.Root,
 	record ProcessRecord,
 	plan MediaPlan,
 	options ProcessOptions,
@@ -178,17 +208,44 @@ func backfillRecord(
 	if plan.Metadata == nil {
 		return record, fmt.Errorf("matched sidecar has no usable metadata")
 	}
-	currentPath := record.OutputPath
+	outputRoot := root.Name()
+	currentRel := outputChild(outputRoot, record.OutputPath)
+	// Unmatched imports never generate XMP. A sidecar at this path belongs
+	// to a different run or the user, even when the media still matches.
+	if currentRel == "" || record.Error != "" || record.Status == OperationSkippedExisting || record.ExistingOutput ||
+		record.expectedOutputHash() == "" || record.XMPHash != "" || !plainOutputParents(root, currentRel) {
+		return record, fmt.Errorf("cannot verify ownership of saved output")
+	}
+	info, err := root.Lstat(currentRel)
+	if err != nil || !info.Mode().IsRegular() {
+		return record, fmt.Errorf("saved media is not a regular file")
+	}
+	if _, err := root.Lstat(currentRel + ".xmp"); !os.IsNotExist(err) {
+		return record, fmt.Errorf("check existing XMP before backfill")
+	}
+	currentPath := filepath.Join(outputRoot, currentRel)
 	desiredDir, dateSelection, err := resolveOutputDirWithDateSource(outputRoot, plan, options)
 	if err != nil {
 		return record, err
 	}
-	desiredPath := filepath.Join(desiredDir, filepath.Base(currentPath))
-	if !strings.EqualFold(filepath.Clean(desiredPath), filepath.Clean(currentPath)) && FileExists(desiredPath) {
-		desiredPath = MakeUniquePath(desiredPath)
+	requested := filepath.Join(desiredDir, filepath.Base(currentPath))
+	desiredRel := outputChild(outputRoot, requested)
+	if desiredRel == "" {
+		return record, fmt.Errorf("unsafe backfill destination: %s", requested)
 	}
-	if err := EnsureDir(filepath.Dir(desiredPath)); err != nil {
+	if err := root.MkdirAll(filepath.Dir(desiredRel), 0o755); err != nil {
 		return record, err
+	}
+	if !plainOutputParents(root, desiredRel) {
+		return record, fmt.Errorf("backfill destination uses a directory alias: %s", requested)
+	}
+	desiredPath := requested
+	if requested != currentPath && outputOccupied(requested) {
+		desiredPath = makeUniqueAcrossRoots(requested, outputRoot, outputRoot)
+		desiredRel = outputChild(outputRoot, desiredPath)
+		record.RequestedOutput = requested
+	} else if requested != currentPath {
+		record.RequestedOutput = ""
 	}
 
 	tempFile, err := os.CreateTemp(filepath.Dir(currentPath), ".gtf-backfill-*"+filepath.Ext(currentPath))
@@ -196,17 +253,18 @@ func backfillRecord(
 		return record, err
 	}
 	tempPath := tempFile.Name()
-	if err := tempFile.Close(); err != nil {
-		_ = os.Remove(tempPath)
-		return record, err
-	}
-	_ = os.Remove(tempPath)
+	tempRel := outputChild(outputRoot, tempPath)
 	defer func() {
-		_ = os.Remove(tempPath)
-		_ = os.Remove(tempPath + ".xmp")
+		_ = root.Remove(tempRel)
+		_ = root.Remove(tempRel + ".xmp")
 	}()
-	if err := DuplicateFile(currentPath, tempPath); err != nil {
-		return record, err
+	copyErr := copyBackfillSource(root, currentRel, tempFile, info, record.expectedOutputHash())
+	closeErr := tempFile.Close()
+	if copyErr != nil {
+		return record, copyErr
+	}
+	if closeErr != nil {
+		return record, closeErr
 	}
 
 	metadataResult := MetadataApplyResult{}
@@ -234,29 +292,36 @@ func backfillRecord(
 		}
 	}
 
-	record.OutputHash, err = HashFile(tempPath)
-	if err != nil {
-		return record, fmt.Errorf("hash updated output: %w", err)
+	// ExifTool can run for some time. Recheck the saved pair before replacing
+	// media or moving the original to a different date folder.
+	updatedHash := record.expectedOutputHash()
+	if options.WriteMetadata {
+		updatedHash, err = HashFile(tempPath)
+		if err != nil {
+			return record, fmt.Errorf("hash updated output: %w", err)
+		}
 	}
-	if strings.EqualFold(filepath.Clean(currentPath), filepath.Clean(desiredPath)) {
-		if err := os.Rename(tempPath, currentPath); err != nil {
-			return record, fmt.Errorf("replace output: %w", err)
+	saved, ok := readSavedOutput(root, currentRel)
+	if !ok || saved.media != record.expectedOutputHash() || saved.xmp != "" || !plainOutputParents(root, desiredRel) ||
+		(currentRel != desiredRel && outputOccupied(desiredPath)) {
+		return record, fmt.Errorf("saved media or destination changed during backfill")
+	}
+	if currentRel != desiredRel || updatedHash != saved.media {
+		if err := root.Rename(tempRel, desiredRel); err != nil {
+			return record, fmt.Errorf("publish repaired output: %w", err)
 		}
-	} else {
-		if err := os.Rename(tempPath, desiredPath); err != nil {
-			return record, fmt.Errorf("move updated output: %w", err)
+	}
+	if metadataResult.XMPHash != "" {
+		if err := root.Rename(tempRel+".xmp", desiredRel+".xmp"); err != nil {
+			return record, fmt.Errorf("publish new XMP sidecar: %w", err)
 		}
-		if err := os.Remove(currentPath); err != nil {
-			_ = os.Remove(desiredPath)
+	}
+	if currentRel != desiredRel {
+		if err := root.Remove(currentRel); err != nil {
 			return record, fmt.Errorf("remove old output after move: %w", err)
 		}
-		moveOptionalSidecar(currentPath+".xmp", desiredPath+".xmp")
 	}
-	if FileExists(tempPath + ".xmp") {
-		if err := os.Rename(tempPath+".xmp", desiredPath+".xmp"); err != nil {
-			return record, fmt.Errorf("move new XMP sidecar: %w", err)
-		}
-	}
+	record.OutputHash = updatedHash
 
 	record.SidecarPath = plan.SidecarPath
 	record.SidecarHash = plan.Metadata.sidecarHash
@@ -287,14 +352,21 @@ func backfillRecord(
 	return record, nil
 }
 
-func moveOptionalSidecar(oldPath string, newPath string) {
-	if !FileExists(oldPath) || strings.EqualFold(filepath.Clean(oldPath), filepath.Clean(newPath)) {
-		return
+// Verify the bytes being copied without a separate full read of a large video.
+func copyBackfillSource(root *os.Root, path string, temp *os.File, info os.FileInfo, expected string) error {
+	src, err := root.Open(path)
+	if err != nil {
+		return err
 	}
-	if FileExists(newPath) {
-		return
+	defer func() { _ = src.Close() }()
+	hash := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(temp, hash), src); err != nil {
+		return err
 	}
-	_ = os.Rename(oldPath, newPath)
+	if fmt.Sprintf("%x", hash.Sum(nil)) != expected {
+		return fmt.Errorf("saved media has changed")
+	}
+	return temp.Chmod(info.Mode().Perm())
 }
 
 func writeSidecarBackfillReport(stateDir string, result SidecarBackfillResult) (string, error) {

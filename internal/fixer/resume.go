@@ -71,6 +71,7 @@ func (r *ProcessRecord) resumeFrom(previous ProcessRecord, requested string) boo
 	r.UsedXMPSidecar = previous.UsedXMPSidecar
 	r.Conflicts = previous.Conflicts
 	r.DuplicateOf = previous.DuplicateOf
+	r.ExistingOutput = previous.ExistingOutput || previous.Status == OperationSkippedExisting
 	r.Status = OperationSkippedResume
 	return true
 }
