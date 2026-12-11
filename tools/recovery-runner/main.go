@@ -312,6 +312,11 @@ func processZip(ctx context.Context, cfg config, archiveDir string, out io.Write
 	state, stateErr := loadRescueState(statePath)
 	switch {
 	case stateErr == nil && state.Phase == "done" && fileExists(target):
+		// Reopen completed rescues through the same source, target and state
+		// validation as incomplete ones before passing them to the ZIP processor.
+		if err := runRescueCommand(ctx, cfg, out, job, source, target, state.Phase, false); err != nil {
+			return classifyRescueError(source, err)
+		}
 		fmt.Fprintf(out, "RESCUE already done bad_ranges=%d\n", len(state.FinalBad))
 	case errors.Is(stateErr, os.ErrNotExist) && !fileExists(target):
 		if err := runRescueCommand(ctx, cfg, out, job, source, target, "", false); err != nil {

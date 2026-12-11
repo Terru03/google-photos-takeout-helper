@@ -21,6 +21,8 @@ const (
 	saveEvery = int64(256 * 1024 * 1024)
 )
 
+var errStopped = errors.New("stopped by user")
+
 // blockSizes sets the read size for the first-pass coarse and reverse copies.
 // Large blocks amortize slow-disk read latency; small blocks lose less data per
 // failed read on badly damaged zones. Bad ranges are always re-read by the
@@ -148,13 +150,16 @@ func main() {
 
 	targetInfo, err := dst.Stat()
 	check(err)
+	if !targetInfo.Mode().IsRegular() || os.SameFile(sourceInfo, targetInfo) {
+		fail("target must be a regular file distinct from the source")
+	}
 	if resumed && targetInfo.Size() != sourceInfo.Size() {
 		fail("target size does not match saved state")
 	}
 	if !resumed {
 		check(dst.Truncate(sourceInfo.Size()))
 	}
-	check(saveState(statePath, state))
+	check(saveState(statePath, state, dst))
 
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	check(err)
@@ -183,13 +188,19 @@ func main() {
 	close(stop)
 	<-done
 	if err != nil {
-		check(saveState(statePath, state))
+		// Only a requested stop is known to leave a consistent in-memory cursor.
+		// On an I/O or checkpoint error, keep the last published checkpoint.
+		if errors.Is(err, errStopped) {
+			check(saveState(statePath, state, dst))
+		}
 		logLine(logFile, "stop phase=%s error=%q", state.Phase, err)
 		fail(err.Error())
 	}
 
-	check(dst.Sync())
-	check(saveState(statePath, state))
+	if state.Phase != "done" {
+		fail("rescue exited without reaching the done phase")
+	}
+	check(saveState(statePath, state, dst))
 	logLine(logFile, "done final_bad_ranges=%d final_bad_bytes=%d", len(state.FinalBad), sumRanges(state.FinalBad))
 
 	fmt.Printf("DONE target=%s\n", target)
@@ -226,9 +237,6 @@ func runRescue(src sourceReader, dst *os.File, statePath string, logFile *os.Fil
 }
 
 func runReverse(src sourceReader, dst *os.File, statePath string, logFile *os.File, state *rescueState, progress *progressState, stopAsked *atomic.Bool, reverseBlock int64) error {
-	if state.ReverseOffset == 0 {
-		state.ReverseOffset = state.SourceSize
-	}
 	buf := make([]byte, reverseBlock)
 	zero := make([]byte, reverseBlock)
 	lastSave := state.SourceSize - state.ReverseOffset
@@ -238,7 +246,7 @@ func runReverse(src sourceReader, dst *os.File, statePath string, logFile *os.Fi
 
 	for state.ReverseOffset > state.Offset {
 		if stopAsked.Load() {
-			return errors.New("stopped by user")
+			return errStopped
 		}
 
 		want := min64(reverseBlock, state.ReverseOffset-state.Offset)
@@ -265,10 +273,7 @@ func runReverse(src sourceReader, dst *os.File, statePath string, logFile *os.Fi
 		processed := state.SourceSize - state.ReverseOffset
 		progress.position.Store(processed)
 		if processed-lastSave >= saveEvery || readErr != nil {
-			if err := dst.Sync(); err != nil {
-				return err
-			}
-			if err := saveState(statePath, state); err != nil {
+			if err := saveState(statePath, state, dst); err != nil {
 				return err
 			}
 			lastSave = processed
@@ -283,7 +288,7 @@ func runReverse(src sourceReader, dst *os.File, statePath string, logFile *os.Fi
 	progress.phase.Store("refine-65536")
 	progress.position.Store(0)
 	progress.total.Store(sumRanges(state.Ranges))
-	return saveState(statePath, state)
+	return saveState(statePath, state, dst)
 }
 
 func runCoarse(src sourceReader, dst *os.File, statePath string, logFile *os.File, state *rescueState, progress *progressState, stopAsked *atomic.Bool, coarseBlock int64) error {
@@ -293,7 +298,7 @@ func runCoarse(src sourceReader, dst *os.File, statePath string, logFile *os.Fil
 
 	for state.Offset < state.SourceSize {
 		if stopAsked.Load() {
-			return errors.New("stopped by user")
+			return errStopped
 		}
 
 		want := min64(coarseBlock, state.SourceSize-state.Offset)
@@ -318,10 +323,7 @@ func runCoarse(src sourceReader, dst *os.File, statePath string, logFile *os.Fil
 		state.Offset += want
 		progress.position.Store(state.Offset)
 		if state.Offset-lastSave >= saveEvery || readErr != nil {
-			if err := dst.Sync(); err != nil {
-				return err
-			}
-			if err := saveState(statePath, state); err != nil {
+			if err := saveState(statePath, state, dst); err != nil {
 				return err
 			}
 			lastSave = state.Offset
@@ -337,7 +339,7 @@ func runCoarse(src sourceReader, dst *os.File, statePath string, logFile *os.Fil
 	progress.phase.Store("refine-65536")
 	progress.position.Store(0)
 	progress.total.Store(sumRanges(state.Ranges))
-	return saveState(statePath, state)
+	return saveState(statePath, state, dst)
 }
 
 func runRefine(src sourceReader, dst *os.File, statePath string, logFile *os.File, state *rescueState, progress *progressState, stopAsked *atomic.Bool) error {
@@ -356,13 +358,13 @@ func runRefine(src sourceReader, dst *os.File, statePath string, logFile *os.Fil
 
 	for state.RangeIndex < len(state.Ranges) {
 		if stopAsked.Load() {
-			return errors.New("stopped by user")
+			return errStopped
 		}
 
 		current := state.Ranges[state.RangeIndex]
 		for state.RangeOffset < current.Size {
 			if stopAsked.Load() {
-				return errors.New("stopped by user")
+				return errStopped
 			}
 
 			want := min64(block, current.Size-state.RangeOffset)
@@ -386,7 +388,7 @@ func runRefine(src sourceReader, dst *os.File, statePath string, logFile *os.Fil
 			position := processedBefore + state.RangeOffset
 			progress.position.Store(position)
 			if position-lastSaveAt >= saveEvery || readErr != nil {
-				if err := saveState(statePath, state); err != nil {
+				if err := saveState(statePath, state, dst); err != nil {
 					return err
 				}
 				lastSaveAt = position
@@ -410,7 +412,7 @@ func runRefine(src sourceReader, dst *os.File, statePath string, logFile *os.Fil
 		progress.position.Store(state.SourceSize)
 		progress.total.Store(state.SourceSize)
 		progress.badBytes.Store(sumRanges(state.FinalBad))
-		return saveState(statePath, state)
+		return saveState(statePath, state, dst)
 	}
 
 	state.Ranges = append([]byteRange(nil), state.NextRanges...)
@@ -426,7 +428,7 @@ func runRefine(src sourceReader, dst *os.File, statePath string, logFile *os.Fil
 	progress.position.Store(0)
 	progress.total.Store(sumRanges(state.Ranges))
 	progress.badBytes.Store(0)
-	return saveState(statePath, state)
+	return saveState(statePath, state, dst)
 }
 
 func loadOrMakeState(path, source, target string, sourceInfo os.FileInfo, coarseBlock int64) (*rescueState, bool, error) {
@@ -457,20 +459,10 @@ func loadOrMakeState(path, source, target string, sourceInfo os.FileInfo, coarse
 		state.SourceModTime != sourceInfo.ModTime().UnixNano() {
 		return nil, false, errors.New("saved state does not match source and target")
 	}
+	if err := validateState(&state); err != nil {
+		return nil, false, fmt.Errorf("invalid saved state: %w", err)
+	}
 	return &state, true, nil
-}
-
-func saveState(path string, state *rescueState) error {
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }
 
 func writeFullAt(dst *os.File, data []byte, offset int64) error {
