@@ -13,6 +13,10 @@ Start with the safest path:
 
 Keep the original ZIP, recovered target, state JSON and rescue log together. Avoid renaming, replacing or editing any of them while recovery is running. Run only one recovery process per target.
 
+The rescue process locks its target until it exits. If another writer is active, wait for it to finish. Each target needs its own checkpoint path, including when you supply `-state`. A lock protects a single target during rescue. Keep separate runner jobs in separate folders.
+
+The runner leaves recovered files in place if the batch summary reports processing errors, metadata verification failures or input media with zero outputs. Inspect the report and the recovered ZIP before retrying. A previous archived log or checkpoint also prevents replacement. Preserve both sets and check which run they belong to before using a fresh output folder. Each queue report and its runner log share a unique suffix.
+
 Version 2 checkpoints record the source and target identities and a SHA-256 checksum of the recovery state and small samples of committed target data. This catches file swaps and sampled changes without rereading the entire ZIP. Edits outside the samples can go undetected. Keep the original archives until the recovered content has been verified.
 
 New checkpoints also record the rescue log identity. A fresh rescue needs an unused log path. On resume, an older checkpoint without a log identity can use an existing log only if its first record matches the original source, target and size. Keep the recovered target and log as separate files with no extra hard links.

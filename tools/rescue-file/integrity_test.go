@@ -60,12 +60,12 @@ func TestRescueChild(t *testing.T) {
 	check(err)
 	id, err := rescueid.ID(src)
 	check(err)
-	dst, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	path := target + ".rescue-state.json"
+	dst, _, err := openRescueTarget(target, path, target+".rescue.log")
 	check(err)
 	check(dst.Truncate(info.Size()))
 	log, err := os.Create(target + ".rescue.log")
 	check(err)
-	path := target + ".rescue-state.json"
 	state, _, err := loadOrMakeState(path, source, target, info, testBlock)
 	check(err)
 	check(bindRescueFiles(state, id, dst, false))
@@ -108,6 +108,9 @@ func TestResumeAfterProcessKill(t *testing.T) {
 			scanner := bufio.NewScanner(out)
 			for scanner.Scan() && scanner.Text() != "KILL-HERE" {
 			}
+			if scanner.Text() == "KILL-HERE" {
+				checkCompetingResume(t, dir, mode, target)
+			}
 			killErr := child.Process.Kill()
 			waitErr := child.Wait()
 			if scanner.Text() != "KILL-HERE" || killErr != nil || waitErr == nil {
@@ -144,6 +147,27 @@ func TestResumeAfterProcessKill(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func checkCompetingResume(t *testing.T, dir, mode, target string) {
+	t.Helper()
+	before := make(map[string][]byte)
+	for _, path := range []string{target, target + ".rescue-state.json", target + ".rescue.log"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Errorf("snapshot %s: %v", path, err)
+			return
+		}
+		before[path] = data
+	}
+	if out, err := rescueChild(t, dir, mode).CombinedOutput(); err == nil || !bytes.Contains(out, []byte("lock rescue target")) {
+		t.Errorf("second writer was not refused: %v %s", err, out)
+	}
+	for path, previous := range before {
+		if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, previous) {
+			t.Errorf("competing resume changed %s: %v", path, err)
+		}
 	}
 }
 

@@ -93,7 +93,7 @@ func Main() {
 	motionMergeTimeout := flag.Duration("motion-merge-timeout", 2*time.Minute, "Timeout for one motion photo pair")
 	deleteSource := flag.Bool("delete-source", false, "Delete the original input folder after a fully clean run with zero unmatched, ambiguous, or error records")
 	restoreMOV := flag.Bool("restore-mov", defaults.RestoreMOVExtension, "Restore .MOV file extension in case the Major Brand EXIF field says \"Apple QuickTime (.MOV/QT)\"")
-	dryRun := flag.Bool("dry-run", false, "Plan the run and generate an audit report without writing files")
+	dryRun := flag.Bool("dry-run", false, "Plan the run and generate an audit report without writing media")
 	verifyWrites := flag.Bool("verify", defaults.VerifyWrites, "Verify written metadata by reading it back with ExifTool")
 	noDeduplicate := flag.Bool("no-deduplicate", !defaults.Deduplicate, "Keep duplicate files instead of linking or reusing exact matches")
 	conflictPolicyValue := flag.String("conflict-policy", string(defaults.ConflictPolicy), "How to handle conflicts between embedded metadata and Takeout JSON: prefer-json, prefer-embedded, merge")
@@ -196,6 +196,10 @@ func Main() {
 	}
 
 	if *mergeMotionPass {
+		if options.DryRun {
+			fmt.Println("Error: --merge-motion-pass cannot run in dry-run mode")
+			os.Exit(1)
+		}
 		library := strings.TrimSpace(*libraryPath)
 		if library == "" {
 			library = strings.TrimSpace(*inputPath)
@@ -448,7 +452,6 @@ func applyOutputProfile(name string, options *fixer.ProcessOptions) error {
 		options.VerifyWrites = true
 		options.RestoreMOVExtension = true
 		options.Deduplicate = true
-		options.DryRun = false
 		options.DeleteSourceAfterSuccess = false
 		options.ConflictPolicy = fixer.ConflictMerge
 		options.AlbumMode = fixer.AlbumModeUniqueOnly
@@ -468,7 +471,6 @@ func applyOutputProfile(name string, options *fixer.ProcessOptions) error {
 		options.RestoreMOVExtension = true
 		options.Deduplicate = true
 		options.KeepLiveVideo = true
-		options.DryRun = false
 		options.DeleteSourceAfterSuccess = false
 		options.ConflictPolicy = fixer.ConflictMerge
 		options.AlbumMode = fixer.AlbumModeUniqueOnly

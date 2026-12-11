@@ -104,6 +104,10 @@ func TestManifestSuccessfulRequiresCompleteRead(t *testing.T) {
 	}{
 		{"completed", success, true},
 		{"review", `{"zipPath":"test.zip","status":"completed_with_review"}`, true},
+		{"date warning", `{"zipPath":"test.zip","status":"completed_with_review","summary":{"totalMedia":1,"outputMedia":1,"suspiciousDates":1}}`, true},
+		{"old preview", `{"zipPath":"test.zip","status":"completed","summary":{"totalMedia":1,"outputMedia":0}}`, false},
+		{"failed verification", `{"zipPath":"test.zip","status":"completed_with_review","summary":{"metadataVerificationFailures":1}}`, false},
+		{"failed output", `{"zipPath":"test.zip","status":"completed_with_review","summary":{"errors":1}}`, false},
 		{"different case", `{"zipPath":"TEST.zip","status":"completed"}`, runtime.GOOS == "windows"},
 		{"later failure", success + `{"zipPath":"test.zip","status":"failed"}`, false},
 		{"truncated", success + `{"zipPath":`, false},
@@ -152,6 +156,14 @@ func TestCleanupRequiresCurrentManifestAndUnchangedTarget(t *testing.T) {
 		}
 	}
 	check(row, true)
+	review := row
+	review.Status = "completed_with_review"
+	review.Summary = &manifestSummary{TotalMedia: 1}
+	check(review, false)
+	review.Summary.OutputMedia = 1
+	check(review, true)
+	review.Summary.Errors = 1
+	check(review, false)
 	old := row
 	old.ZipModified = old.ZipModified.Add(-time.Hour)
 	check(old, false)

@@ -89,7 +89,7 @@ func Process(
 		return err
 	}
 
-	stateStore, err := OpenStateStore(filepath.Join(runtimePaths.StateDir, "state.jsonl"))
+	stateStore, err := openStateStore(filepath.Join(runtimePaths.StateDir, "state.jsonl"), options.DryRun)
 	if err != nil {
 		return err
 	}
@@ -125,8 +125,10 @@ func Process(
 		}
 
 		record, suspiciousDates := processPlanToRoots(outputPath, finalOutputRoot, plan, options, stateStore)
-		if err := stateStore.Put(record); err != nil {
-			Log(LoggerError, "Failed to persist state for %s: %v", plan.RelativePath, err)
+		if !options.DryRun {
+			if err := stateStore.Put(record); err != nil {
+				return fmt.Errorf("persist processing state for %s: %w", plan.RelativePath, err)
+			}
 		}
 		report.Add(record)
 		report.AddSuspiciousDates(suspiciousDates)

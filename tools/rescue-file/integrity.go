@@ -18,6 +18,32 @@ func sameRescuePath(a, b string) bool {
 	return a == b || (runtime.GOOS == "windows" && strings.EqualFold(a, b))
 }
 
+// The target stays open across checkpoint replacements. The OS releases its
+// lock on process exit, including a watchdog kill, without a stale lock file.
+func openRescueTarget(target, statePath, logPath string) (*os.File, bool, error) {
+	_, err := os.Lstat(statePath)
+	existing := err == nil
+	if !existing && !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
+	flags := os.O_RDWR
+	if !existing {
+		if _, err := os.Lstat(logPath); !errors.Is(err, os.ErrNotExist) {
+			return nil, false, fmt.Errorf("cannot start a new rescue with an existing or inaccessible log: %s", logPath)
+		}
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	dst, err := os.OpenFile(target, flags, 0o644)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := lockTarget(dst); err != nil {
+		dst.Close()
+		return nil, false, fmt.Errorf("cannot lock rescue target %s for exclusive recovery: %w", target, err)
+	}
+	return dst, existing, nil
+}
+
 // Resolve parent aliases even when the target and checkpoint do not exist yet.
 // Existing writable paths must be ordinary files and distinct from each other.
 func checkRescuePaths(source, target, state, log string) error {

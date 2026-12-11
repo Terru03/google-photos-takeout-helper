@@ -26,6 +26,10 @@ type StateStore struct {
 }
 
 func OpenStateStore(path string) (*StateStore, error) {
+	return openStateStore(path, false)
+}
+
+func openStateStore(path string, readOnly bool) (*StateStore, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -53,6 +57,10 @@ func OpenStateStore(path string) (*StateStore, error) {
 				store.Warnings = append(store.Warnings, fmt.Sprintf("ignored corrupt state line %d: %v", lineNumber, err))
 				continue
 			}
+			// Legacy plans are neither completed copies nor deduplication sources.
+			if record.Status == OperationDryRun {
+				continue
+			}
 			if record.SourceRelPath == "" {
 				store.Warnings = append(store.Warnings, fmt.Sprintf("ignored state line %d with empty sourceRelPath", lineNumber))
 				continue
@@ -69,6 +77,9 @@ func OpenStateStore(path string) (*StateStore, error) {
 		}
 	}
 
+	if readOnly {
+		return store, nil
+	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, err

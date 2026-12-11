@@ -8,8 +8,8 @@ import (
 	"github.com/Terru03/google-photos-takeout-helper/tools/internal/blocksize"
 )
 
-// validateState rejects impossible cursors and ranges before opening the
-// destination for writing. Reverse-pass ranges can be in descending order.
+// validateState rejects impossible cursors and ranges before writing any
+// recovered bytes. Reverse-pass ranges can be in descending order.
 func validateState(s *rescueState) error {
 	if s.SourceSize < 0 || s.Offset < 0 || s.Offset > s.SourceSize ||
 		s.ReverseOffset < 0 || s.ReverseOffset > s.SourceSize {

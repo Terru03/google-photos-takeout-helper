@@ -1093,6 +1093,7 @@ func writeReviewReport(t *testing.T, outputPath string) {
 	t.Helper()
 	writeReport(t, outputPath, fixer.RunReportSummary{
 		TotalMedia:                   10,
+		OutputMedia:                  9,
 		Matched:                      4,
 		Unmatched:                    3,
 		Ambiguous:                    2,

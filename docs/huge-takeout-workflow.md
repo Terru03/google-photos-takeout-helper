@@ -68,7 +68,9 @@ A dry run extracts one ZIP at a time and writes reports without writing repaired
 .\GoogleTakeoutFixer.exe --batch-zips --zip-root "D:\Takeout_Zips" --work "C:\GTF_Work" --output "B:\Google_Photos_Final" --dry-run
 ```
 
-Use this to check matching quality, suspicious dates, and folder layout before a real run.
+Use this to check matching quality, suspicious dates, and folder layout before a real run. A preview counts ZIPs as planned and writes a separate history under `.gtf/batch/dry-run.jsonl`. It can write reports, logs and the sidecar cache. It leaves imported media, the import manifest and per-file resume records alone. An explicit `--dry-run` remains active with an output profile.
+
+If an older preview marked a ZIP complete with input media and zero outputs, a real run now retries it. Older mixed runs can be ambiguous. Compare the output with the original ZIPs before relying on previously reported totals.
 
 ### 3. Real batch run
 

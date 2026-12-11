@@ -132,31 +132,25 @@ func main() {
 	check(err)
 	defer src.Close()
 
+	sourceID, err := rescueid.ID(src)
+	check(err)
+	dst, existing, err := openRescueTarget(target, statePath, logPath)
+	check(err)
+	defer dst.Close()
+
+	// Load only after taking the target lock. A previous writer may have
+	// published a newer cursor right up until its target handle closed.
 	state, resumed, err := loadOrMakeState(statePath, source, target, sourceInfo, blocks.coarse)
 	check(err)
+	if existing != resumed {
+		fail("checkpoint appeared or disappeared while opening the rescue target")
+	}
 	if *reverseArg && state.Phase != "coarse" && state.Phase != "reverse" {
 		fail("reverse can start only during coarse phase")
 	}
 	if resumed && state.Version == 1 && !*acceptLegacy {
 		fail("version 1 checkpoint lacks file identity, verify the original pair before using -accept-legacy-state")
 	}
-	sourceID, err := rescueid.ID(src)
-	check(err)
-
-	if !resumed {
-		if _, err := os.Lstat(logPath); !errors.Is(err, os.ErrNotExist) {
-			fail("cannot start a new rescue with an existing or inaccessible log: " + logPath)
-		}
-	}
-	var dst *os.File
-	if resumed {
-		dst, err = os.OpenFile(target, os.O_RDWR, 0)
-	} else {
-		dst, err = os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
-	}
-	check(err)
-	defer dst.Close()
-
 	targetInfo, err := dst.Stat()
 	check(err)
 	if !targetInfo.Mode().IsRegular() || os.SameFile(sourceInfo, targetInfo) {
