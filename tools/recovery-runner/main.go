@@ -25,13 +25,20 @@ import (
 var errDeferZip = errors.New("defer ZIP")
 
 type rescueState struct {
-	Phase    string            `json:"phase"`
-	FinalBad []json.RawMessage `json:"final_bad_ranges"`
+	Version       int               `json:"version"`
+	Source        string            `json:"source"`
+	SourceSize    int64             `json:"source_size"`
+	SourceModTime int64             `json:"source_mod_time"`
+	Target        string            `json:"target"`
+	Phase         string            `json:"phase"`
+	FinalBad      []json.RawMessage `json:"final_bad_ranges"`
 }
 
 type manifestEntry struct {
-	ZipPath string `json:"zipPath"`
-	Status  string `json:"status"`
+	ZipPath     string    `json:"zipPath"`
+	ZipSize     int64     `json:"zipSize"`
+	ZipModified time.Time `json:"zipModified"`
+	Status      string    `json:"status"`
 }
 
 type config struct {
@@ -290,7 +297,11 @@ func processZip(ctx context.Context, cfg config, archiveDir string, out io.Write
 	}
 
 	archiveState := filepath.Join(archiveDir, filepath.Base(target)+".rescue-state.json")
-	if !fileExists(target) && fileExists(archiveState) && manifestSuccessful(cfg.outputDir, target) {
+	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) && fileExists(archiveState) {
+		archived, readErr := loadRescueState(archiveState)
+		if readErr != nil || !archived.matchesSource(source, target) || !manifestSuccessful(cfg.outputDir, target, nil) {
+			return fmt.Errorf("%w: archived state and manifest do not confirm %s", errDeferZip, filepath.Base(source))
+		}
 		fmt.Fprintf(out, "SKIP done %d/%d %s\n", job.Index, job.Total, filepath.Base(source))
 		return nil
 	}
@@ -355,32 +366,39 @@ func processZip(ctx context.Context, cfg config, archiveDir string, out io.Write
 		)
 	}
 
-	fmt.Fprintf(out, "PROCESS %d/%d %s\n", job.Index, job.Total, filepath.Base(target))
-	if err := runCommand(
-		ctx,
-		out,
-		cfg.cliTool,
-		buildZipProcessArgs(cfg, target)...,
-	); err != nil {
-		cleanupErr := clearTemporaryDirs(cfg.workDir, cfg.stagingDir)
-		if cleanupErr != nil {
-			return fmt.Errorf("process %s: %w; cleanup: %v", filepath.Base(source), err, cleanupErr)
-		}
-		return fmt.Errorf("%w: process %s: %v", errDeferZip, filepath.Base(source), err)
+	if state.Version != 2 || !state.matchesSource(source, target) {
+		return fmt.Errorf("%w: expected a matching version 2 checkpoint, check the rescue tool version", errDeferZip)
 	}
-	if !manifestSuccessful(cfg.outputDir, target) {
-		if err := clearTemporaryDirs(cfg.workDir, cfg.stagingDir); err != nil {
+	files := []string{target, statePath, target + ".rescue.log"}
+	before := make([]os.FileInfo, len(files))
+	for i, path := range files {
+		before[i], err = snapshotFile(path)
+		if err != nil {
 			return err
 		}
-		return fmt.Errorf("%w: manifest does not mark %s complete", errDeferZip, filepath.Base(target))
+	}
+	fmt.Fprintf(out, "PROCESS %d/%d %s\n", job.Index, job.Total, filepath.Base(target))
+	if err := runZipProcessor(ctx, cfg, out, target); err != nil {
+		return err
+	}
+	if !manifestSuccessful(cfg.outputDir, target, before[0]) {
+		return fmt.Errorf("%w: manifest does not confirm this version of %s", errDeferZip, filepath.Base(target))
+	}
+	for i, path := range files {
+		if !unchangedFile(path, before[i]) {
+			return fmt.Errorf("refusing cleanup after recovery file changed: %s", path)
+		}
 	}
 
-	for _, path := range []string{statePath, target + ".rescue.log"} {
+	for _, path := range files[1:] {
 		if err := copyFile(path, filepath.Join(archiveDir, filepath.Base(path))); err != nil {
 			return err
 		}
 	}
-	for _, path := range []string{target, statePath, target + ".rescue.log"} {
+	for i, path := range files {
+		if !unchangedFile(path, before[i]) {
+			return fmt.Errorf("refusing to remove changed recovery file: %s", path)
+		}
 		if err := requireChildPath(cfg.recoveryDir, path); err != nil {
 			return err
 		}
@@ -863,15 +881,14 @@ func runCommand(ctx context.Context, out io.Writer, name string, args ...string)
 	return nil
 }
 
-func manifestSuccessful(outputDir string, zipPath string) bool {
+func manifestSuccessful(outputDir, zipPath string, target os.FileInfo) bool {
 	path := filepath.Join(outputDir, ".gtf", "batch", "manifest.jsonl")
 	file, err := os.Open(path)
 	if err != nil {
 		return false
 	}
 	defer file.Close()
-	want := filepath.Clean(zipPath)
-	status := ""
+	var latest manifestEntry
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
@@ -882,12 +899,51 @@ func manifestSuccessful(outputDir string, zipPath string) bool {
 			strings.TrimSpace(entry.ZipPath) == "" || strings.TrimSpace(entry.Status) == "" {
 			return false
 		}
-		got := filepath.Clean(entry.ZipPath)
-		if got == want || (runtime.GOOS == "windows" && strings.EqualFold(got, want)) {
-			status = entry.Status
+		if samePath(entry.ZipPath, zipPath) {
+			latest = entry
 		}
 	}
-	return scanner.Err() == nil && (status == "completed" || status == "completed_with_review")
+	if scanner.Err() != nil || (latest.Status != "completed" && latest.Status != "completed_with_review") {
+		return false
+	}
+	// An archived target no longer exists. For live cleanup, match the same
+	// path, size and modification time used by the batch ZIP fingerprint.
+	return target == nil || (latest.ZipSize == target.Size() && latest.ZipModified.Equal(target.ModTime()))
+}
+
+func samePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	return a == b || (runtime.GOOS == "windows" && strings.EqualFold(a, b))
+}
+
+func (state rescueState) matchesSource(source, target string) bool {
+	info, err := os.Stat(source)
+	return err == nil && info.Mode().IsRegular() && (state.Version == 1 || state.Version == 2) &&
+		state.Phase == "done" && samePath(state.Source, source) && samePath(state.Target, target) &&
+		state.SourceSize == info.Size() && state.SourceModTime == info.ModTime().UnixNano()
+}
+
+// Stat the open file so Windows captures its identity before processing.
+func snapshotFile(path string) (os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || !unchangedFile(path, info) {
+		return nil, fmt.Errorf("unsafe recovery file: %s", path)
+	}
+	return info, nil
+}
+
+func unchangedFile(path string, before os.FileInfo) bool {
+	after, err := os.Lstat(path)
+	return err == nil && after.Mode().IsRegular() && os.SameFile(before, after) &&
+		after.Size() == before.Size() && after.ModTime().Equal(before.ModTime())
 }
 
 func copyFile(source string, target string) error {
@@ -896,51 +952,33 @@ func copyFile(source string, target string) error {
 		return err
 	}
 	defer input.Close()
-	output, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	info, err := input.Stat()
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(output, input)
-	closeErr := output.Close()
-	if copyErr != nil {
-		return copyErr
+	if old, err := os.Lstat(target); err == nil {
+		if !old.Mode().IsRegular() || os.SameFile(info, old) {
+			return fmt.Errorf("unsafe recovery archive path: %s", target)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return closeErr
-}
-
-func clearTemporaryDirs(paths ...string) error {
-	for _, path := range paths {
-		root, err := filepath.Abs(path)
-		if err != nil {
-			return err
-		}
-		root = filepath.Clean(root)
-		volumeRoot := filepath.VolumeName(root) + string(filepath.Separator)
-		if strings.EqualFold(root, volumeRoot) {
-			return fmt.Errorf("refuse to clear volume root: %s", root)
-		}
-		info, err := os.Stat(root)
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("temporary path is not a folder: %s", root)
-		}
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			child := filepath.Join(root, entry.Name())
-			if err := requireChildPath(root, child); err != nil {
-				return err
-			}
-			if err := os.RemoveAll(child); err != nil {
-				return err
-			}
-		}
+	output, err := os.CreateTemp(filepath.Dir(target), ".archive-*")
+	if err != nil {
+		return err
 	}
-	return nil
+	defer os.Remove(output.Name())
+	defer output.Close()
+	if _, err := io.Copy(output, input); err != nil {
+		return err
+	}
+	if err := output.Sync(); err != nil {
+		return err
+	}
+	if err := output.Close(); err != nil {
+		return err
+	}
+	return os.Rename(output.Name(), target)
 }
 
 func writeJSONFile(path string, value any) error {

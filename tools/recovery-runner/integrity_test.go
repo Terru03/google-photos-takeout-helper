@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -112,9 +113,101 @@ func TestManifestSuccessfulRequiresCompleteRead(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.rows), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if got := manifestSuccessful(root, "test.zip"); got != tc.want {
+			if got := manifestSuccessful(root, "test.zip", nil); got != tc.want {
 				t.Fatalf("manifestSuccessful = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCleanupRequiresCurrentManifestAndUnchangedTarget(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "test.zip")
+	path := filepath.Join(root, ".gtf", "batch", "manifest.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := snapshotFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := manifestEntry{ZipPath: target, ZipSize: info.Size(), ZipModified: info.ModTime().UTC(), Status: "completed"}
+	check := func(entry manifestEntry, want bool) {
+		t.Helper()
+		data, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if manifestSuccessful(root, target, info) != want {
+			t.Fatalf("unexpected cleanup decision for %+v", entry)
+		}
+	}
+	check(row, true)
+	old := row
+	old.ZipModified = old.ZipModified.Add(-time.Hour)
+	check(old, false)
+	old = row
+	old.ZipSize++
+	check(old, false)
+
+	if err := os.Rename(target, target+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(target, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if unchangedFile(target, info) {
+		t.Fatal("same-size replacement is eligible for cleanup")
+	}
+}
+
+func TestArchiveCannotOverwriteItsOwnSource(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "state.json")
+	if err := os.WriteFile(path, []byte("preserve"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFile(path, path); err == nil {
+		t.Fatal("archive accepted its own source")
+	}
+	archive := filepath.Join(root, "archived.json")
+	if err := copyFile(path, archive); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(archive); err != nil || string(got) != "preserve" {
+		t.Fatalf("archive content mismatch: %q %v", got, err)
+	}
+}
+
+func TestArchivedRescueMustMatchCurrentSource(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "original.zip")
+	target := filepath.Join(dir, "recovered.zip")
+	if err := os.WriteFile(source, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := rescueState{Version: 1, Phase: "done", Source: source, Target: target,
+		SourceModTime: info.ModTime().UnixNano(), SourceSize: info.Size()}
+	if !state.matchesSource(source, target) || state.matchesSource(source, target+".other") {
+		t.Fatal("incorrect archived path decision")
+	}
+	if err := os.WriteFile(source, []byte("different source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if state.matchesSource(source, target) {
+		t.Fatal("archived success would skip a different source")
 	}
 }
